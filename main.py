@@ -182,8 +182,11 @@ def report(usages, started, verification, output):
           f'Final output {output or "not written"}')
 
 
-def run(args):
-    load_dotenv(ROOT / '.env', override=False)
+def run(args, *, progress=None, system_prompt=None, verification_model=None):
+    cli = progress is None
+    if cli:
+        load_dotenv(ROOT / '.env', override=False)
+        progress = lambda stage: None
     key = os.getenv('OPENAI_API_KEY', '').strip()
     if not key:
         raise ValueError('Set OPENAI_API_KEY in .env or the process environment')
@@ -209,9 +212,10 @@ def run(args):
 
     started = time.monotonic()
     pdf, pages = prepare(source)
-    prompt = (ROOT / 'prompts/system.md').read_text(encoding='utf-8')
+    prompt = system_prompt or (ROOT / 'prompts/system.md').read_text(encoding='utf-8')
     review = (ROOT / 'prompts/verify.md').read_text(encoding='utf-8') if verify else ''
-    print(f'Model {model} | Input {source.name} | Pages {pages}', flush=True)
+    if cli:
+        print(f'Model {model} | Input {source.name} | Pages {pages}', flush=True)
     file_id = container = saved = None
     usages = []
     verification = 'pending' if verify else 'disabled'
@@ -219,22 +223,26 @@ def run(args):
     logging.getLogger('openai').setLevel(logging.CRITICAL)
     with OpenAI(api_key=key, base_url=API_URL, timeout=timeout, max_retries=0) as client:
         try:
+            progress('uploading')
             file_id = client.files.create(
                 purpose='user_data', file=('source.pdf', pdf, 'application/pdf')
             ).id
             container = client.containers.create(
                 name='nepali-document-translation', file_ids=[file_id]
             ).id
+            progress('translating')
             data = generate(
                 client, model, file_id, container, prompt,
                 'Translate the attached source. Save /mnt/data/draft.docx.', 'draft.docx', usages,
             )
             if verify:
                 save_docx(draft, data, args.overwrite)
-                print(f'Draft saved at {draft}', flush=True)
+                if cli:
+                    print(f'Draft saved at {draft}', flush=True)
                 verification = 'failed'
+                progress('verifying')
                 data = generate(
-                    client, model, file_id, container, prompt + '\n\n' + review,
+                    client, verification_model or model, file_id, container, prompt + '\n\n' + review,
                     'Review /mnt/data/draft.docx against the attached original. '
                     'Save /mnt/data/final.docx.', 'final.docx', usages,
                 )
@@ -260,7 +268,10 @@ def run(args):
                             print(f'Cleanup failed for {label}', file=sys.stderr)
             else:
                 print(f'Remote IDs retained: file={file_id}, container={container}', file=sys.stderr)
-            report(usages, started, verification, saved)
+            if cli:
+                report(usages, started, verification, saved)
+    return {'output': saved, 'usage': usages, 'verification': verification,
+            'duration': time.monotonic() - started, 'model': model}
 
 
 def main():
