@@ -16,3 +16,11 @@ temp/
 *.log
 logs/
 ~$*.docx
+/storage/
+node_modules/
+.next/
+next-env.d.ts
+*.tsbuildinfo
+playwright-report/
+test-results/
+*.sqlite3

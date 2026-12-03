@@ -1,0 +1,90 @@
+name: nepali-documents
+x-api: &api
+  build:
+    context: .
+    dockerfile: apps/api/Dockerfile
+  environment: &app-environment
+    DATABASE_URL: postgresql+psycopg://documents:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres/documents
+    REDIS_URL: redis://redis:6379/0
+    DOCUMENT_STORAGE: /private
+    APP_ORIGIN: ${APP_ORIGIN:-http://localhost:3000}
+    OPENAI_MODEL: ${OPENAI_MODEL:-gpt-6.2-astra}
+    SEGMENTATION_MODEL: ${SEGMENTATION_MODEL:-}
+    VERIFICATION_MODEL: ${VERIFICATION_MODEL:-}
+    VERIFY: ${VERIFY:-false}
+    API_TIMEOUT: ${API_TIMEOUT:-900}
+    JOB_TIMEOUT: ${JOB_TIMEOUT:-2400}
+    JOB_MAX_ATTEMPTS: ${JOB_MAX_ATTEMPTS:-3}
+    MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-25000000}
+    MAX_UPLOAD_PAGES: ${MAX_UPLOAD_PAGES:-100}
+    SESSION_HOURS: ${SESSION_HOURS:-12}
+    DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-Asia/Kathmandu}
+    DELETED_PERSON_RETENTION_DAYS: ${DELETED_PERSON_RETENTION_DAYS:-30}
+  volumes:
+    - private:/private
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+services:
+  postgres:
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_DB: documents
+      POSTGRES_USER: documents
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -U, documents]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis:7.4-alpine
+    command: [redis-server, --appendonly, "yes"]
+    volumes:
+      - broker:/data
+  migrate:
+    <<: *api
+    command: [alembic, upgrade, head]
+    depends_on:
+      postgres:
+        condition: service_healthy
+  api:
+    <<: *api
+    command: [uvicorn, apps.api.app.main:app, --host, 0.0.0.0, --port, "8000", --no-access-log]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+  worker:
+    <<: *api
+    command: [celery, -A, apps.api.app.worker:celery, worker, --loglevel=INFO, --queues=documents, --hostname=documents@%h, "--concurrency=${WORKER_CONCURRENCY:-2}"]
+    restart: unless-stopped
+    depends_on: [api]
+  provider-worker:
+    <<: *api
+    environment:
+      <<: *app-environment
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    command: [celery, -A, apps.api.app.worker:celery, worker, --loglevel=INFO, --queues=provider, --hostname=provider@%h, "--concurrency=${OPENAI_CONCURRENCY:-2}"]
+    restart: unless-stopped
+    depends_on: [api]
+  dispatcher:
+    <<: *api
+    command: [python, -m, apps.api.app.worker]
+    restart: unless-stopped
+    depends_on: [api]
+  web:
+    build:
+      context: apps/web
+      args:
+        DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-Asia/Kathmandu}
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on: [api]
+volumes:
+  database:
+  broker:
+  private:

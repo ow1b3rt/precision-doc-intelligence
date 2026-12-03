@@ -1,5 +1,19 @@
 # Nepali Document Intelligence
 
+## Web application
+
+The private web application provides person workspaces, original uploads, grouping review, background translation, Word versions, previews and ZIP exports. Preserve the existing `.env` and add a random alphanumeric `POSTGRES_PASSWORD`. Set `OPENAI_API_KEY` for live translation and automatic document identification.
+
+```powershell
+docker compose up -d --build
+docker compose exec api alembic current
+docker compose exec api python -m scripts.create_user --username admin --role admin
+```
+
+Open http://localhost:3000. See [deployment](docs/DEPLOYMENT.md), [architecture](docs/ARCHITECTURE.md), [testing](docs/TESTING.md) and [implementation status](docs/IMPLEMENTATION_STATUS.md).
+
+## Command-line workflow
+
 Translate official Nepali documents into editable English Word files. The original PDF and translation instructions go to a multimodal OpenAI model, which generates the DOCX using Code Interpreter. V1 makes a fresh request to compare the draft with the source and keeps both Word files.
 
 ## Windows setup
