@@ -22,6 +22,8 @@ Set `WEB_PORT=3085` or choose another unused port. The backend binds only to `12
 
 For private testing without a reverse proxy, set `DEPLOY_PROXY=local` and `APP_ORIGIN=http://localhost:3085` with the same port as `WEB_PORT`. Forward that port over SSH from your computer using `ssh -L 3085:127.0.0.1:3085 user@server`, then open `http://localhost:3085`.
 
+For temporary direct IP testing, set `DEPLOY_PROXY=public-test`, `WEB_BIND=0.0.0.0`, `WEB_PORT=3069`, and `APP_ORIGIN=http://SERVER_IPV4:3069` in `.env`. Use your server's IPv4 address and rerun `bash setup.sh`. This publishes only the selected web port and leaves ports 80 and 443 alone. Allow inbound TCP on the selected port from your own IP in the hosting firewall. HTTP sends login credentials and document traffic without encryption. Use a disposable account and synthetic files for this mode.
+
 Rerun the script after updating the checkout. It keeps application volumes and leaves the existing administrator password in place. After successful setup you can clear `ADMIN_PASSWORD` from `.env`. Use the interactive password-reset command to change the account later. Keep the original `POSTGRES_PASSWORD` for an initialized PostgreSQL volume.
 
 Use `docker compose -f docker-compose.yml -f docker-compose.server.yml ps` and add `logs --tail=100 proxy api worker provider-worker` in place of `ps` to diagnose startup. Back up PostgreSQL and private storage before upgrades. If a migration fails, inspect it before attempting rollback or restoring the database snapshot.
