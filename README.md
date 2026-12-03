@@ -2,6 +2,8 @@
 
 ## Web application
 
+For a Linux server, edit `.env` and run `bash setup.sh`. The script sets up Compose, migrations, the first administrator, and automatic HTTPS for your domain. [Linux server setup](docs/DEPLOYMENT.md#linux-server-with-automatic-https)
+
 The private web application provides person workspaces, original uploads, grouping review, background translation, Word versions, previews and ZIP exports. Preserve the existing `.env` and add a random alphanumeric `POSTGRES_PASSWORD`. Set `OPENAI_API_KEY` for live translation and automatic document identification.
 
 ```powershell

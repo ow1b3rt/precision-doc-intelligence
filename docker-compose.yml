@@ -1,5 +1,6 @@
 name: nepali-documents
 x-api: &api
+  image: nepali-documents-api:local
   build:
     context: .
     dockerfile: apps/api/Dockerfile

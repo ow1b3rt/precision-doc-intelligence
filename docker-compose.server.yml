@@ -1,0 +1,41 @@
+services:
+  postgres:
+    restart: unless-stopped
+  redis:
+    restart: unless-stopped
+  api:
+    restart: unless-stopped
+  web:
+    restart: unless-stopped
+    environment:
+      HOSTNAME: "0.0.0.0"
+  proxy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    environment:
+      APP_ORIGIN: ${APP_ORIGIN:?Set APP_ORIGIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./infrastructure/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - tls_data:/data
+      - proxy_config:/config
+    depends_on: [web]
+  bootstrap:
+    image: nepali-documents-api:local
+    profiles: [setup]
+    entrypoint: [python, -m, scripts.bootstrap_server]
+    environment:
+      DATABASE_URL: postgresql+psycopg://documents:${POSTGRES_PASSWORD}@postgres/documents
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      APP_ORIGIN: ${APP_ORIGIN:?Set APP_ORIGIN in .env}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+
+volumes:
+  tls_data:
+  proxy_config:

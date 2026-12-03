@@ -1,5 +1,27 @@
 # Deployment
 
+## Linux server with automatic HTTPS
+
+Point your domain's DNS at the server and make inbound TCP ports 80 and 443 available to Caddy. Run from the repository root on the server:
+
+```bash
+cp -n .env.example .env
+```
+
+Edit `.env` and set `APP_ORIGIN=https://documents.example.com`, a random alphanumeric `POSTGRES_PASSWORD` of at least 24 characters, and a strong `ADMIN_PASSWORD` of at least 16 characters. Set `OPENAI_API_KEY` for live processing. Use `ADMIN_USERNAME` to override the default username `admin`. Single-quote values in `.env` when they contain dollar signs so Compose preserves them literally.
+
+```bash
+bash setup.sh
+```
+
+The script installs Docker Engine and Compose on Ubuntu or Debian if missing, applies migrations, provisions the administrator, starts the services, and waits for HTTPS readiness. Docker installation requires root or sudo. On other Linux distributions it uses an existing Docker Engine and Compose installation. Keep ports 80 and 443 free for this setup. DNS and any cloud firewall rules must be configured with your hosting provider.
+
+Rerun the script after updating the checkout. It keeps application volumes and leaves the existing administrator password in place. After successful setup you can clear `ADMIN_PASSWORD` from `.env`. Use the interactive password-reset command to change the account later. Keep the original `POSTGRES_PASSWORD` for an initialized PostgreSQL volume.
+
+Use `docker compose -f docker-compose.yml -f docker-compose.server.yml ps` and add `logs --tail=100 proxy api worker provider-worker` in place of `ps` to diagnose startup. Back up PostgreSQL and private storage before upgrades. If a migration fails, inspect it before attempting rollback or restoring the database snapshot.
+
+## Local Compose setup
+
 From the repository root, preserve the existing `.env`. Add a long random alphanumeric `POSTGRES_PASSWORD`, keep or supply `OPENAI_API_KEY`, and set `APP_ORIGIN=http://localhost:3000` for local use.
 
 ```powershell
