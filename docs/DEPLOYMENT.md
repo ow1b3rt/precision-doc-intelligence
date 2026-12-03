@@ -16,6 +16,12 @@ bash setup.sh
 
 The script installs Docker Engine and Compose on Ubuntu or Debian if missing, applies migrations, provisions the administrator, starts the services, and waits for HTTPS readiness. Docker installation requires root or sudo. On other Linux distributions it uses an existing Docker Engine and Compose installation. Keep ports 80 and 443 free for this setup. DNS and any cloud firewall rules must be configured with your hosting provider.
 
+### Shared server
+
+Set `WEB_PORT=3085` or choose another unused port. The backend binds only to `127.0.0.1`. If your existing HTTPS proxy already uses ports 80 and 443, set `DEPLOY_PROXY=external` and keep `APP_ORIGIN` set to your public HTTPS domain. Route that domain through your existing proxy to `http://127.0.0.1:3085`. In this mode the installer checks the loopback backend. Your existing proxy is responsible for routing and TLS.
+
+For private testing without a reverse proxy, set `DEPLOY_PROXY=local` and `APP_ORIGIN=http://localhost:3085` with the same port as `WEB_PORT`. Forward that port over SSH from your computer using `ssh -L 3085:127.0.0.1:3085 user@server`, then open `http://localhost:3085`.
+
 Rerun the script after updating the checkout. It keeps application volumes and leaves the existing administrator password in place. After successful setup you can clear `ADMIN_PASSWORD` from `.env`. Use the interactive password-reset command to change the account later. Keep the original `POSTGRES_PASSWORD` for an initialized PostgreSQL volume.
 
 Use `docker compose -f docker-compose.yml -f docker-compose.server.yml ps` and add `logs --tail=100 proxy api worker provider-worker` in place of `ps` to diagnose startup. Back up PostgreSQL and private storage before upgrades. If a migration fails, inspect it before attempting rollback or restoring the database snapshot.

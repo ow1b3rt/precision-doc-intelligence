@@ -63,22 +63,38 @@ compose() {
 
 compose config --quiet
 compose build api web
-site=$(compose run --rm --no-deps bootstrap --check)
+settings=$(compose run --rm --no-deps bootstrap --check)
+read -r site web_port proxy_mode <<< "$settings"
+services=(api worker provider-worker dispatcher web)
+if [[ "$proxy_mode" == bundled ]]; then
+    services+=(proxy)
+else
+    compose --profile bundled-proxy stop proxy
+fi
 compose up -d --no-build postgres redis
 compose run --rm migrate
 compose run --rm --no-deps bootstrap
-compose up -d --no-build api worker provider-worker dispatcher web proxy
+compose up -d --no-build "${services[@]}"
 
-printf 'Checking HTTPS and application readiness at %s\n' "$site"
-hostname=${site#https://}
+printf 'Checking application readiness for %s\n' "$site"
+check_url="http://127.0.0.1:$web_port/api/v1/health/ready"
+args=(--noproxy '*' --max-time 5)
+if [[ "$proxy_mode" == bundled ]]; then
+    hostname=${site#https://}
+    args+=(--resolve "$hostname:443:127.0.0.1")
+    check_url="$site/api/v1/health/ready"
+fi
 for ((attempt=0; attempt<30; attempt++)); do
-    args=(--noproxy '*' --resolve "$hostname:443:127.0.0.1" --max-time 5)
-    status=$(curl "${args[@]}" --silent --output /dev/null --write-out '%{http_code}' "$site/api/v1/health/ready" || true)
+    status=$(curl "${args[@]}" --silent --output /dev/null --write-out '%{http_code}' "$check_url" || true)
     if [[ "$status" == 200 ]]; then
-        printf 'Ready at %s\n' "$site"
+        if [[ "$proxy_mode" == external ]]; then
+            printf 'Backend ready at http://127.0.0.1:%s. Route %s to that address through your existing proxy.\n' "$web_port" "$site"
+        else
+            printf 'Ready at %s\n' "$site"
+        fi
         exit 0
     fi
     sleep 4
 done
 compose ps
-die "Readiness check did not pass. Check DNS, ports 80 and 443, and Compose logs for proxy, api, worker, and provider-worker."
+die "Readiness check failed at $check_url. Check port bindings and Compose logs."

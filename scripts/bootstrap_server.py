@@ -19,7 +19,16 @@ def main():
     origin = os.environ.get("APP_ORIGIN", "")
     username = os.environ.get("ADMIN_USERNAME", "admin")
     password = os.environ.get("ADMIN_PASSWORD", "")
-    if not re.fullmatch(PUBLIC_ORIGIN, origin) or len(origin) > 261:
+    port = os.environ.get("WEB_PORT", "3000")
+    mode = os.environ.get("DEPLOY_PROXY", "bundled")
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or not 1024 <= int(port) <= 65535:
+        parser.error("WEB_PORT must be between 1024 and 65535.")
+    if mode not in {"bundled", "external", "local"}:
+        parser.error("DEPLOY_PROXY must be bundled, external, or local.")
+    if mode == "local":
+        if origin != f"http://localhost:{port}":
+            parser.error("Local mode requires APP_ORIGIN=http://localhost:WEB_PORT with the chosen port.")
+    elif not re.fullmatch(PUBLIC_ORIGIN, origin) or len(origin) > 261:
         parser.error("APP_ORIGIN must be a lowercase HTTPS hostname with no path, port, or trailing slash.")
     if not re.fullmatch(r"[A-Za-z0-9]{24,}", os.environ.get("POSTGRES_PASSWORD", "")):
         parser.error("POSTGRES_PASSWORD must contain at least 24 alphanumeric characters.")
@@ -29,7 +38,7 @@ def main():
         parser.error("ADMIN_PASSWORD must contain 16 to 256 characters.")
 
     if args.check:
-        print(origin)
+        print(origin, port, mode)
         return
 
     with Session.begin() as db:
