@@ -506,7 +506,7 @@ def translation_for(db, user, identifier):
 def versions(document_id: UUID, user=auth_dep, db=db_dep):
     resource_for(db, user, Document, document_id)
     query = select(Translation).where(Translation.document_id == document_id)
-    return [fields(row, "id version source_revision review_status review_notes model created_at")
+    return [fields(row, "id version source_revision review_status review_notes model verification_method created_at")
             | {"has_preview": bool(row.preview_storage_key)} for row in listing(db, query)]
 
 
@@ -771,7 +771,8 @@ def usage(offset: int = 0, user=auth_dep, db=db_dep):
     query = select(Usage).join(Job, Job.id == Usage.job_id)
     if user.role != "admin":
         query = query.where(Job.requested_by == user.id)
-    return [fields(row, "id job_id model operation input_tokens output_tokens cached_input_tokens processing_duration_ms created_at")
+    return [fields(row, "id job_id model operation input_tokens output_tokens cached_input_tokens reasoning_tokens "
+                        "attempt_number processing_duration_ms created_at")
             for row in listing(db, query, offset)]
 
 

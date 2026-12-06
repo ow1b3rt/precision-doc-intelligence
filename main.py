@@ -144,17 +144,22 @@ def token_cost(model, usage):
             + usage.output_tokens * rates[2]) / 1_000_000
 
 
-def generate(client, model, source_id, container, prompt, task, filename, usages):
+def generate(client, model, source_id, container, prompt, task, filename, usages, *,
+             report_usage=None, operation='translation', regions=None):
     file_input = {'type': 'input_file', 'file_id': source_id}
     if model.startswith(('gpt-6', 'gpt-5.6')):
         file_input['detail'] = 'high'
+    content = [file_input] if regions is None else regions
+    started = time.monotonic()
     response = client.responses.create(
         model=model, instructions=prompt, store=False,
-        input=[{'role': 'user', 'content': [file_input, {'type': 'input_text', 'text': task}]}],
+        input=[{'role': 'user', 'content': [*content, {'type': 'input_text', 'text': task}]}],
         tools=[{'type': 'code_interpreter', 'container': container}], tool_choice='required',
         service_tier='default',
     )
     usages.append((response.model or model, response.usage))
+    if report_usage is not None:
+        report_usage(operation, response.model or model, response.usage, time.monotonic() - started)
     if response.status != 'completed':
         raise RuntimeError('OpenAI response did not complete')
     data = download(client, response, container, filename)
@@ -182,7 +187,8 @@ def report(usages, started, verification, output):
           f'Final output {output or "not written"}')
 
 
-def run(args, *, progress=None, system_prompt=None, verification_model=None):
+def run(args, *, progress=None, system_prompt=None, verification_model=None, report_usage=None,
+        verification_plan=None):
     cli = progress is None
     if cli:
         load_dotenv(ROOT / '.env', override=False)
@@ -234,6 +240,7 @@ def run(args, *, progress=None, system_prompt=None, verification_model=None):
             data = generate(
                 client, model, file_id, container, prompt,
                 'Translate the attached source. Save /mnt/data/draft.docx.', 'draft.docx', usages,
+                report_usage=report_usage,
             )
             if verify:
                 save_docx(draft, data, args.overwrite)
@@ -241,15 +248,29 @@ def run(args, *, progress=None, system_prompt=None, verification_model=None):
                     print(f'Draft saved at {draft}', flush=True)
                 verification = 'failed'
                 progress('verifying')
-                data = generate(
-                    client, verification_model or model, file_id, container, prompt + '\n\n' + review,
-                    'Review /mnt/data/draft.docx against the attached original. '
-                    'Save /mnt/data/final.docx.', 'final.docx', usages,
-                )
+                plan = verification_plan(source, data) if verification_plan is not None else None
+                if plan is None:
+                    data = generate(
+                        client, verification_model or model, file_id, container, prompt + '\n\n' + review,
+                        'Review /mnt/data/draft.docx against the attached original. '
+                        'Save /mnt/data/final.docx.', 'final.docx', usages, report_usage=report_usage,
+                        operation='verification',
+                    )
+                    review_outcome = 'completed'
+                elif plan.regions:
+                    data = generate(
+                        client, verification_model or model, file_id, container, plan.instructions,
+                        'Review the attached regions against /mnt/data/draft.docx. '
+                        'Save /mnt/data/final.docx.', 'final.docx', usages, report_usage=report_usage,
+                        operation='verification_regions', regions=plan.regions,
+                    )
+                    review_outcome = 'targeted'
+                else:
+                    review_outcome = 'field_checks'
             save_docx(output, data, args.overwrite)
             saved = output
             if verify:
-                verification = 'completed'
+                verification = review_outcome
         finally:
             if not args.keep_remote:
                 cleanup = client.with_options(timeout=30, max_retries=2)

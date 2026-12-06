@@ -50,7 +50,7 @@ test("private navigation and document workspace", async ({ page, context }) => {
     if (path.includes("/pages/")) return route.fulfill({ status: 404 });
     if (path.endsWith("/group")) { documents = [{ ...document, grouping_status: "CONFIRMED" }]; return reply({ documents: [document.id] }); }
     if (path.endsWith("/translate")) return reply({ id: "translate" });
-    if (path.endsWith("/translations")) return reply([{ id: "v1", version: 1, source_revision: 1, review_status: "UNREVIEWED", review_notes: "", has_preview: true }]);
+    if (path.endsWith("/translations")) return reply([{ id: "v1", version: 1, source_revision: 1, review_status: "UNREVIEWED", review_notes: "", has_preview: true, verification_method: "targeted" }]);
     if (path.endsWith("/preview") || path.endsWith("/source")) return route.fulfill({ body: samplePdf(), contentType: "application/pdf" });
     if (path.endsWith("/review")) return reply({ id: "v1", review_status: "APPROVED" });
     if (path.endsWith("/download")) return route.fulfill({ body: "Mock artifact", headers: { "Content-Disposition": `attachment; filename=${path.includes("/jobs/") ? "translations.zip" : "sample.docx"}` } });
@@ -91,6 +91,7 @@ test("private navigation and document workspace", async ({ page, context }) => {
   await expect(page.getByText("Translation queued.")).toBeVisible();
   await page.getByRole("link", { name: "Preview and review" }).click();
   await expect(page.getByRole("heading", { name: "Document review" })).toBeVisible();
+  await expect(page.getByText("Targeted numeric verification")).toBeVisible();
   await expect(page.locator("canvas").first()).toHaveAttribute("width", "250");
   await expect(page.locator("canvas").last()).toHaveAttribute("width", "250");
   await page.setViewportSize({ width: 390, height: 844 });

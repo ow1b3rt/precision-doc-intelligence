@@ -17,6 +17,7 @@ const loginSchema = z.object({ username: z.string().min(1).max(80), password: z.
 const nameSchema = z.string().trim().min(1).max(160);
 const label = (value: string) => value.replaceAll("_", " ").toLowerCase();
 const groupingLabel = (value: string) => value === "REVIEW_REQUIRED" ? "Grouping Review Required" : label(value);
+const verificationMethods = { full: "Full verification", targeted: "Targeted numeric verification", field_checks: "Printed numeric fields checked" };
 const pendingTranslation = (value?: string) => ["QUEUED", "RUNNING", "RETRY_SCHEDULED", "CANCEL_REQUESTED"].includes(value ?? "");
 const message = (error: unknown) => error instanceof Error ? error.message : "The request could not be completed.";
 
@@ -330,7 +331,8 @@ function ReviewScreen({ person, id }: { person: string; id: string }) {
       {version && <div className="panel row between">
         <label>Translation version<select value={version.id} onChange={event => setSelected(event.target.value)}>
           {versions.data?.map(row => <option key={row.id} value={row.id}>Version {row.version} · source revision {row.source_revision}</option>)}
-        </select></label><Button asChild><a href={`${API}/translations/${version.id}/download`}>Download DOCX</a></Button>
+        </select></label>{version.verification_method && <span>{verificationMethods[version.verification_method]}</span>}
+        <Button asChild><a href={`${API}/translations/${version.id}/download`}>Download DOCX</a></Button>
       </div>}
       <div className="row mobile-tabs"><Button aria-pressed={panel === "original"} onClick={() => setPanel("original")}>Original</Button>
         <Button aria-pressed={panel === "translation"} onClick={() => setPanel("translation")}>Translation</Button></div>
@@ -493,12 +495,15 @@ function SettingsPage() {
 }
 
 function Records({ audit }: { audit: boolean }) {
-  type RecordRow = { id: string; model?: string; operation?: string; input_tokens?: number; output_tokens?: number; cached_input_tokens?: number; action?: string; resource_id?: string; created_at: string };
+  type RecordRow = { id: string; model?: string; operation?: string; input_tokens?: number; output_tokens?: number; cached_input_tokens?: number; reasoning_tokens?: number | null; processing_duration_ms?: number | null; attempt_number?: number | null; action?: string; resource_id?: string; created_at: string };
   const query = useData<RecordRow[]>(audit ? "/audit" : "/usage");
   return <State query={query} empty={!query.data?.length}><div className="panel stack">
     {!audit && <p className="muted">Estimated cost unavailable.</p>}
     {query.data?.map(row => <div key={row.id} className="row between"><span>{audit ? `${row.action} · ${row.resource_id ?? "—"}` :
-      `${row.operation} · ${row.model} · ${row.input_tokens} input · ${row.output_tokens} output · ${row.cached_input_tokens} cached`}</span>
+      [row.operation && label(row.operation), row.model, `${row.input_tokens} input`, `${row.output_tokens} output`,
+        `${row.cached_input_tokens} cached`, row.reasoning_tokens != null && `${row.reasoning_tokens} reasoning`,
+        row.processing_duration_ms != null && `${(row.processing_duration_ms / 1000).toFixed(1)} s`,
+        row.attempt_number != null && `attempt ${row.attempt_number}`].filter(Boolean).join(" · ")}</span>
       <span className="muted">{displayDate(row.created_at)}</span></div>)}
   </div></State>;
 }

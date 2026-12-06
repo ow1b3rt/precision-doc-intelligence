@@ -1,4 +1,3 @@
-import base64
 import hashlib
 import logging
 import os
@@ -14,11 +13,12 @@ from uuid import UUID
 
 from celery import Celery
 from openai import APIStatusError, OpenAI
-from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, or_, select, update
 
 import main as engine
 from .db import Document, Job, Notification, Person, Session, Translation, Upload, Usage, now
+from .quality import PROMPT as REGION_PROMPT, verification_regions
+from .segmentation import Assignment, BOUNDARY_INSTRUCTIONS, Boundary, segment
 from .storage import allocate, path_for, render_page, source_pdf, validate_word
 from .workspaces import translate, write_pages
 
@@ -31,79 +31,54 @@ celery.conf.update(
 )
 
 
-class Group(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    title: str
-    category: str
-    pages: list[int]
-    review: bool
-    evidence: str
-    front_back: bool
+def record_usage(db, job_id, attempt, records):
+    for operation, model, usage, duration in records:
+        if usage is not None:
+            db.add(Usage(job_id=job_id, operation=operation, model=model, attempt_number=attempt,
+                         input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+                         cached_input_tokens=getattr(getattr(usage, "input_tokens_details", None), "cached_tokens", 0) or 0,
+                         reasoning_tokens=getattr(getattr(usage, "output_tokens_details", None), "reasoning_tokens", None),
+                         processing_duration_ms=int(duration * 1000)))
 
 
-class Segments(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    groups: list[Group]
-
-
-def record_usage(db, job, operation, model, usage, duration=None):
-    if usage:
-        db.add(Usage(job_id=job.id, operation=operation, model=model,
-                     input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
-                     cached_input_tokens=getattr(usage.input_tokens_details, "cached_tokens", 0) or 0,
-                     processing_duration_ms=int(duration * 1000) if duration is not None else None))
-
-
-def identify(db, job):
+def identify(db, job, report_usage):
     pages = job.payload["pages"]
-    single = job.payload["single"]
-    groups = []
-    if single:
-        groups = [("Uploaded document", "unknown", pages, False, {"source": "manual_override"})]
+    if job.payload["single"]:
+        groups = [Assignment("Uploaded document", "unknown", pages, False, {"source": "manual_override"})]
     else:
         prompt = (engine.ROOT / "prompts/document_segmentation.md").read_text(encoding="utf-8")
-        model = os.getenv("SEGMENTATION_MODEL") or os.getenv("OPENAI_MODEL") or engine.DEFAULT_MODEL
+        default_model = os.getenv("OPENAI_MODEL") or engine.DEFAULT_MODEL
+        model = os.getenv("SEGMENTATION_MODEL") or default_model
+        review_model = os.getenv("SEGMENTATION_REVIEW_MODEL") or default_model
+        detail = os.getenv("SEGMENTATION_DETAIL", "high").strip().lower()
+        if detail not in {"low", "high"}:
+            raise ValueError("SEGMENTATION_DETAIL must be low or high")
+
+        def render(upload_id, number, maximum):
+            upload = db.get(Upload, UUID(upload_id))
+            return render_page(path_for(upload.storage_key), upload.mime_type, number - 1, maximum)
+
         with OpenAI(timeout=int(os.getenv("API_TIMEOUT", "900")), max_retries=0) as client:
-            for start in range(0, len(pages), 8):
-                batch = pages[start:start + 8]
-                content = []
-                for index, (upload_id, number) in enumerate(batch, 1):
-                    upload = db.get(Upload, UUID(upload_id))
-                    jpeg = render_page(path_for(upload.storage_key), upload.mime_type, number - 1, 1400)
-                    content.extend([
-                        {"type": "input_text", "text": f"Page {index}"},
-                        {"type": "input_image", "detail": "high",
-                         "image_url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()},
-                    ])
+            def request(content, schema, operation):
+                selected_model = model if operation == "segmentation" else review_model
+                instructions = BOUNDARY_INSTRUCTIONS if schema is Boundary else prompt
                 started = time.monotonic()
-                response = client.responses.parse(model=model, instructions=prompt, store=False,
-                                                  input=[{"role": "user", "content": content}],
-                                                  text_format=Segments)
-                record_usage(db, job, "segmentation", response.model, response.usage, time.monotonic() - started)
-                parsed = response.output_parsed
-                covered = [page for group in parsed.groups for page in group.pages] if parsed else []
-                if sorted(covered) != list(range(1, len(batch) + 1)):
-                    groups.append(("Unclassified pages", "unknown", batch, True, {"source": "invalid_assignment"}))
-                    continue
-                for group in parsed.groups:
-                    if group.pages:
-                        edge = (start > 0 and 1 in group.pages) or (
-                            start + len(batch) < len(pages) and len(batch) in group.pages
-                        )
-                        groups.append((group.title[:160] or "Untitled document",
-                                       group.category[:80] or "unknown",
-                                       [batch[i - 1] for i in group.pages], group.review or edge,
-                                       {"front_back": group.front_back, "batch_edge": edge}))
-    for title, category, assignments, review, metadata in groups:
-        document = Document(person_id=job.person_id, title=title, document_type=category,
-                            classification_metadata=metadata | {"translation_preferences": {
+                response = client.responses.parse(model=selected_model, instructions=instructions, store=False,
+                                                  input=[{"role": "user", "content": content}], text_format=schema)
+                report_usage(operation, response.model or selected_model, response.usage, time.monotonic() - started)
+                return response.output_parsed
+
+            groups = segment(pages, render, request, detail)
+    for group in groups:
+        document = Document(person_id=job.person_id, title=group.title, document_type=group.category,
+                            classification_metadata=group.metadata | {"translation_preferences": {
                                 "auto": job.payload["auto"], "verify": job.payload["verify"],
                             }},
-                            grouping_status="REVIEW_REQUIRED" if review else "CONFIRMED")
+                            grouping_status="REVIEW_REQUIRED" if group.review else "CONFIRMED")
         db.add(document)
         db.flush()
-        write_pages(db, document, assignments)
-        if review:
+        write_pages(db, document, group.pages)
+        if group.review:
             db.add(Notification(user_id=job.requested_by, job_id=job.id, title="Grouping needs review"))
         elif job.payload["auto"]:
             translate(db, document, job.requested_by, job.payload["verify"])
@@ -140,20 +115,27 @@ def stage(identifier, attempt, name=None):
             raise Cancelled
 
 
-def perform_translation(db, job, progress):
+def perform_translation(db, job, progress, report_usage):
     model = os.getenv("OPENAI_MODEL") or engine.DEFAULT_MODEL
     verification_model = os.getenv("VERIFICATION_MODEL") or model
     prompt = (engine.ROOT / "prompts/system.md").read_text(encoding="utf-8")
     verify = job.payload["verify"]
+    mode = os.getenv("VERIFICATION_MODE", "full").strip().lower()
+    if verify and mode not in {"full", "targeted"}:
+        raise ValueError("VERIFICATION_MODE must be full or targeted")
     prompt_material = prompt
     if verify:
         prompt_material += (engine.ROOT / "prompts/verify.md").read_text(encoding="utf-8")
+        if mode == "targeted":
+            prompt_material += REGION_PROMPT.read_text(encoding="utf-8")
     with tempfile.TemporaryDirectory() as folder:
         source, output = Path(folder) / "source.pdf", Path(folder) / "translation.docx"
-        source_pdf(db, job.payload["pages"], source)
+        source_pdf(db, job.payload["pages"], source, max_bytes=engine.MAX_PDF_BYTES)
         result = engine.run(Namespace(source=source, output=output, model=model,
                                       verify=verify, overwrite=False, keep_remote=False),
-                            progress=progress, system_prompt=prompt, verification_model=verification_model)
+                            progress=progress, system_prompt=prompt, verification_model=verification_model,
+                            report_usage=report_usage,
+                            verification_plan=verification_regions if verify and mode == "targeted" else None)
         progress("generating_preview")
         generated = output.read_bytes()
         validate_word(generated)
@@ -167,16 +149,17 @@ def perform_translation(db, job, progress):
         document = db.get(Document, job.document_id, with_for_update=True)
         version = db.scalar(select(func.max(Translation.version)).where(
             Translation.document_id == document.id)) or 0
+        check = result.get("verification") if verify else None
         db.add(Translation(document_id=document.id, job_id=job.id, version=version + 1,
                            source_revision=job.payload["revision"], source_pages=job.payload["pages"],
                            model=result["usage"][0][0], verification_enabled=verify,
+                           verification_method="full" if check == "completed" else check,
                            prompt_hash=hashlib.sha256(prompt_material.encode()).hexdigest(),
                            docx_storage_key=key, preview_storage_key=preview_key))
-        for index, (reported_model, usage) in enumerate(result["usage"]):
-            record_usage(db, job, "verification" if index else "translation", reported_model, usage,
-                         result.get("duration") if len(result["usage"]) == 1 else None)
         if verify:
-            db.add(Notification(user_id=job.requested_by, job_id=job.id, title="Verification completed"))
+            title = {"field_checks": "Printed numeric fields checked", "targeted": "Targeted verification completed"}
+            db.add(Notification(user_id=job.requested_by, job_id=job.id,
+                                title=title.get(check, "Verification completed")))
 
 
 def export(db, job):
@@ -226,6 +209,11 @@ def process(identifier):
 
     thread = threading.Thread(target=heartbeat, daemon=True)
     thread.start()
+    records = []
+
+    def report_usage(*record):
+        records.append(record)
+
     try:
         with Session.begin() as db:
             job = db.get(Job, identifier)
@@ -233,9 +221,9 @@ def process(identifier):
             if person.deleted_at:
                 raise Cancelled
             if job.job_type == "segmentation":
-                identify(db, job)
+                identify(db, job, report_usage)
             elif job.job_type == "translation":
-                perform_translation(db, job, lambda value: stage(identifier, attempt, value))
+                perform_translation(db, job, lambda value: stage(identifier, attempt, value), report_usage)
             elif job.job_type == "preview":
                 row = db.get(Translation, UUID(job.payload["translation_id"]))
                 source = path_for(row.docx_storage_key)
@@ -251,11 +239,13 @@ def process(identifier):
             job.status = "SUCCEEDED"
             job.current_stage = "completed"
             job.completed_at = now()
+            record_usage(db, identifier, attempt, records)
             db.add(Notification(user_id=job.requested_by, job_id=job.id,
                                 title=f"{job.job_type.capitalize()} completed"))
     except Exception as exc:
         with Session.begin() as db:
             job = db.get(Job, identifier, with_for_update=True)
+            record_usage(db, identifier, attempt, records)
             if job.attempt_count != attempt or job.status not in {"RUNNING", "CANCEL_REQUESTED"}:
                 return
             if isinstance(exc, Cancelled) or job.status == "CANCEL_REQUESTED":

@@ -2,7 +2,9 @@
 
 The upload route validates each original, stores it under a generated key and stages an identification job in the same database transaction. Duplicate SHA-256 values are scoped to the current workspace. A reprocess flag selects the existing immutable original for a new identification job.
 
-Workers use a strict structured response and check that the model accounted for each page exactly once. Batches contain up to eight page images. Edges of neighboring batches are flagged for grouping review. An invalid or incomplete page assignment creates a group covering the whole batch with a review flag. The single-document override uses the ordered upload and page sequence without a model call.
+Workers use a strict structured response and require nonempty groups in consecutive source order, with each page assigned exactly once. Batches contain up to eight page images. An invalid or incomplete final assignment creates a group covering the whole batch with a review flag. The single-document override uses the ordered upload and page sequence without a model call.
+
+Set `SEGMENTATION_DETAIL=low` to evaluate a lower-resolution first pass. Only batches with invalid assignments or an explicit review flag get a high-detail pass. Those pages still require confirmation. A separate high-detail check examines the two pages at each batch boundary. It can establish a clear separation or join a clear continuation when both groups are review-free and share a known category. Ambiguous edges require confirmation. `SEGMENTATION_MODEL` selects the first-pass model and `SEGMENTATION_REVIEW_MODEL` selects the optional high-detail model. Both inherit `OPENAI_MODEL` when unset.
 
 Documents marked **Grouping Review Required** offer an ordered preview of the current pages. **Confirm & Translate** works for one document or a selection and uses each document's saved verification setting. **Confirm grouping only** saves the grouping without starting translation. Confirming an existing group preserves its page assignments and source revision. The workspace shows grouping, translation processing, and human review separately.
 

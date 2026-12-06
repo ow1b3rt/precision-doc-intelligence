@@ -8,4 +8,6 @@ People scope uploads, logical documents, versions, jobs and exports. Upload form
 
 `POST /api/v1/people/{person_id}/group` accepts `translation` set to `auto` by default or `none` for grouping only. Clients can send `expected_revisions` keyed by each replaced document UUID to reject stale edits. The response includes `jobs` for any translations queued by the edit.
 
+Translation versions include `verification_method` when available. Values are `full`, `targeted` and `field_checks`. Usage records include `attempt_number`, `reasoning_tokens` and `processing_duration_ms` where available. These fields are nullable for historical records.
+
 File routes return authorized bytes and support Range where backed by a FileResponse. SSE emits a snapshot of the signed-in user's notifications when it changes and periodically revalidates the session. List endpoints generally return the latest 100 results and support offsets where indicated by the schema.

@@ -1,6 +1,7 @@
 import hashlib
 import os
 import warnings
+from itertools import groupby
 from pathlib import Path
 from threading import RLock
 from uuid import UUID, uuid4
@@ -122,9 +123,7 @@ def inspect(path):
 def render_page(path, mime, index, maximum):
     if mime == "application/pdf":
         with pdf_lock, pymupdf.open(path, filetype="pdf") as pdf:
-            page = pdf[index]
-            scale = min(2.5, maximum / max(page.rect.width, page.rect.height))
-            return page.get_pixmap(matrix=pymupdf.Matrix(scale, scale)).tobytes("jpeg")
+            return render_pdf_page(pdf[index], maximum)
     from io import BytesIO
 
     with Image.open(path) as image:
@@ -138,14 +137,47 @@ def render_page(path, mime, index, maximum):
             return buffer.getvalue()
 
 
-def source_pdf(db, pages, destination):
+def render_pdf_page(page, maximum):
+    scale = min(2.5, maximum / max(page.rect.width, page.rect.height))
+    return page.get_pixmap(matrix=pymupdf.Matrix(scale, scale)).tobytes("jpeg")
+
+
+def append_image(pdf, jpeg):
+    with pymupdf.open(stream=jpeg, filetype="jpeg") as image:
+        with pymupdf.open(stream=image.convert_to_pdf(), filetype="pdf") as page:
+            pdf.insert_pdf(page)
+
+
+def source_pdf(db, pages, destination, *, max_bytes=None):
+    assemble_source_pdf(db, pages, destination, preserve_pdf=True)
+    if max_bytes is not None and destination.stat().st_size >= max_bytes:
+        assemble_source_pdf(db, pages, destination, preserve_pdf=False)
+
+
+def assemble_source_pdf(db, pages, destination, *, preserve_pdf):
     from .db import Upload
 
     with pdf_lock, pymupdf.open() as pdf:
-        for upload_id, number in pages:
+        for upload_id, assignments in groupby(pages, key=lambda page: page[0]):
             upload = db.get(Upload, UUID(upload_id))
-            jpeg = render_page(path_for(upload.storage_key), upload.mime_type, number - 1, 2300)
-            with pymupdf.open(stream=jpeg, filetype="jpeg") as image:
-                with pymupdf.open(stream=image.convert_to_pdf(), filetype="pdf") as page:
-                    pdf.insert_pdf(page)
-        pdf.save(destination, deflate=True)
+            path = path_for(upload.storage_key)
+            indices = [number - 1 for _, number in assignments]
+            if upload.mime_type != "application/pdf":
+                for index in indices:
+                    append_image(pdf, render_page(path, upload.mime_type, index, 2300))
+                continue
+            with pymupdf.open(path, filetype="pdf") as original:
+                # Flatten pages with annotations or widgets to retain their visible
+                # appearances using the same rendering path as earlier snapshots.
+                native = {index for index in indices if preserve_pdf
+                          and not (original[index].first_annot or original[index].first_widget)}
+                last_native = next((index for index in reversed(indices) if index in native), None)
+                for index in indices:
+                    if index in native:
+                        pdf.insert_pdf(original, from_page=index, to_page=index, links=False,
+                                       annots=False, widgets=False, final=index == last_native)
+                    else:
+                        original_page = original[index]
+                        flattened = pdf.new_page(width=original_page.rect.width, height=original_page.rect.height)
+                        flattened.insert_image(flattened.rect, stream=render_pdf_page(original_page, 2300))
+        pdf.save(destination, garbage=3, deflate=True)

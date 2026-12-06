@@ -122,6 +122,7 @@ class Translation(Record, Base):
     model: Mapped[str] = mapped_column(String(120))
     prompt_hash: Mapped[str] = mapped_column(String(64))
     verification_enabled: Mapped[bool] = mapped_column(Boolean)
+    verification_method: Mapped[str | None] = mapped_column(String(24))
     docx_storage_key: Mapped[str] = mapped_column(String(100), unique=True)
     preview_storage_key: Mapped[str | None] = mapped_column(String(100))
     review_status: Mapped[str] = mapped_column(String(24), default="UNREVIEWED")
@@ -146,6 +147,8 @@ class Usage(Record, Base):
     input_tokens: Mapped[int] = mapped_column(Integer)
     output_tokens: Mapped[int] = mapped_column(Integer)
     cached_input_tokens: Mapped[int] = mapped_column(Integer)
+    reasoning_tokens: Mapped[int | None] = mapped_column(Integer)
+    attempt_number: Mapped[int | None] = mapped_column(Integer)
     processing_duration_ms: Mapped[int | None] = mapped_column(Integer)
 
 

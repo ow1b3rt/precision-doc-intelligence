@@ -6,6 +6,7 @@ import unittest
 from argparse import Namespace
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -145,6 +146,7 @@ class PipelineTests(unittest.TestCase):
         self.requests = []
         self.responses = 0
         self.fail_review = False
+        self.review_regions = None
         self.docx = make_docx(WD_COLOR_INDEX.YELLOW)
         self.logs = self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(redirect_stderr(io.StringIO()))
@@ -172,10 +174,14 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(payload['tools'], [{'type': 'code_interpreter', 'container': 'cntr-test'}])
             self.assertFalse(payload['store'])
             self.assertNotIn('previous_response_id', payload)
-            self.assertEqual(payload['input'][0]['content'][0],
-                             {'type': 'input_file', 'file_id': 'file-source', 'detail': 'high'})
+            content = payload['input'][0]['content']
+            if self.responses == 2 and self.review_regions:
+                self.assertEqual(content[:-1], self.review_regions)
+                self.assertNotIn('input_file', {item['type'] for item in content})
+            else:
+                self.assertEqual(content[0], {'type': 'input_file', 'file_id': 'file-source', 'detail': 'high'})
             if self.responses == 2:
-                self.assertIn('Verification prompt', payload['instructions'])
+                self.assertIn('Targeted prompt' if self.review_regions else 'Verification prompt', payload['instructions'])
                 self.assertTrue(self.draft.exists())
                 if self.fail_review:
                     return httpx.Response(500, json={'error': {'message': 'sensitive error body'}})
@@ -189,7 +195,8 @@ class PipelineTests(unittest.TestCase):
                     'type': 'output_text', 'text': 'SENSITIVE MODEL TEXT', 'annotations': annotations,
                 }]}],
                 'usage': {'input_tokens': 10, 'output_tokens': 5, 'total_tokens': 15,
-                          'input_tokens_details': {'cached_tokens': 2}},
+                          'input_tokens_details': {'cached_tokens': 2},
+                          'output_tokens_details': {'reasoning_tokens': 3}},
             })
         if route == '/v1/containers/cntr-test/files':
             if request.url.params.get('after'):
@@ -224,6 +231,23 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.requests[-2:], [
             ('DELETE', '/v1/containers/cntr-test'), ('DELETE', '/v1/files/file-source'),
         ])
+
+    def test_targeted_verification_uses_crops_without_reattaching_source(self):
+        self.review_regions = [{'type': 'input_text', 'text': 'Source page 1'},
+                               {'type': 'input_image', 'detail': 'high', 'image_url': 'data:image/jpeg;base64,eA=='}]
+        records = []
+        result = main.run(self.args, report_usage=lambda *record: records.append(record),
+                          verification_plan=lambda *_: SimpleNamespace(regions=self.review_regions, instructions='Targeted prompt'))
+        self.assertEqual(result['verification'], 'targeted')
+        self.assertEqual([record[0] for record in records], ['translation', 'verification_regions'])
+        self.assertEqual(records[1][2].output_tokens_details.reasoning_tokens, 3)
+        self.assertEqual(self.output.read_bytes(), self.docx)
+
+    def test_field_checks_skip_the_second_provider_request(self):
+        result = main.run(self.args, verification_plan=lambda *_: SimpleNamespace(regions=[]))
+        self.assertEqual(result['verification'], 'field_checks')
+        self.assertEqual(self.responses, 1)
+        self.assertEqual(self.output.read_bytes(), self.docx)
 
     def test_existing_draft_blocks_api(self):
         self.draft.parent.mkdir()

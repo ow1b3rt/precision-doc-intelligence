@@ -44,4 +44,4 @@ export type DocumentRow = { id: string; title: string; document_type: string; gr
 export type Original = { id: string; original_filename: string; page_count: number };
 export type Job = { id: string; person_id: string; document_id?: string; job_type: string; current_stage: string; status: string; attempt_count: number; created_at: string };
 export type Notice = { id: string; job_id: string; title: string; read_at?: string; created_at: string };
-export type Version = { id: string; version: number; source_revision: number; review_status: string; review_notes: string; has_preview: boolean };
+export type Version = { id: string; version: number; source_revision: number; review_status: string; review_notes: string; has_preview: boolean; verification_method?: "full" | "targeted" | "field_checks" | null };

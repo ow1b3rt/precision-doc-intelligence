@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.pool import StaticPool
 
-from apps.api.app import main, security, storage, worker
+from apps.api.app import main, quality, security, storage, worker
 from apps.api.app.db import Base, Document, Job, SourcePage, Translation, User, now
 from apps.api.app.security import ORIGIN, passwords
 
@@ -138,9 +138,11 @@ class WebTests(unittest.TestCase):
         self.assertEqual(job.payload, {"pages": group["pages"], "revision": 3, "verify": True})
         def translate(args, **kwargs):
             self.assertTrue(args.verify)
+            self.assertIs(quality.verification_regions, kwargs["verification_plan"])
             word.save(args.output)
-            return {"usage": [("synthetic", None), ("synthetic", None)]}
-        with patch.object(worker.engine, "run", translate), patch.object(worker, "preview", return_value=None):
+            return {"usage": [("synthetic", None)], "verification": "field_checks"}
+        with (patch.dict(os.environ, {"VERIFICATION_MODE": "targeted"}),
+              patch.object(worker.engine, "run", translate), patch.object(worker, "preview", return_value=None)):
             worker.process(queued)
         rows = self.alice.get(f"/api/v1/people/{person}/documents").json()
         self.assertEqual((rows[0]["grouping_status"], rows[0]["processing"], rows[0]["latest"]["review_status"]),
@@ -149,6 +151,7 @@ class WebTests(unittest.TestCase):
         versions = self.alice.get(f"/api/v1/documents/{document_id}/translations").json()
         self.assertEqual([(row["version"], row["source_revision"], row["review_status"]) for row in versions],
                          [(2, 3, "UNREVIEWED"), (1, 2, "APPROVED")])
+        self.assertEqual([row["verification_method"] for row in versions], ["field_checks", None])
         self.assertTrue(self.alice.get(f"/api/v1/translations/{versions[0]['id']}/download").content.startswith(b"PK"))
         with main.Session() as db:
             self.assertCountEqual(db.scalars(select(SourcePage.id).where(SourcePage.document_id == document_id)).all(), source_ids)
@@ -195,6 +198,26 @@ class WebTests(unittest.TestCase):
         self.assertEqual(len(self.confirm(person, legacy).json()["jobs"]), 1)
         job, = self.translation_jobs(person)
         self.assertEqual((str(job.document_id), job.payload["verify"]), (legacy["id"], True))
+
+    def test_provider_usage_survives_failed_translation_attempt(self):
+        person, group = self.identify_review_group()
+        job, = self.confirm(person, group).json()["jobs"]
+
+        def fail_after_draft(_args, **kwargs):
+            usage = SimpleNamespace(input_tokens=35, output_tokens=12,
+                                    input_tokens_details=SimpleNamespace(cached_tokens=7),
+                                    output_tokens_details=SimpleNamespace(reasoning_tokens=5))
+            kwargs["report_usage"]("translation", "synthetic", usage, 1.25)
+            raise RuntimeError("Synthetic artifact failure")
+
+        with patch.object(worker.engine, "run", fail_after_draft):
+            worker.process(job)
+        self.assertEqual(self.alice.get(f"/api/v1/jobs/{job}").json()["status"], "FAILED")
+        self.assertEqual(self.alice.get(f"/api/v1/documents/{group['id']}/translations").json(), [])
+        usage, = self.alice.get("/api/v1/usage").json()
+        self.assertEqual((usage["attempt_number"], usage["processing_duration_ms"], usage["reasoning_tokens"],
+                          usage["cached_input_tokens"], usage["job_id"]), (1, 1250, 5, 7, job))
+        self.assertEqual(self.bob.get("/api/v1/usage").json(), [])
 
     def test_regroup_retains_preferences_for_split_and_allows_manual_only(self):
         person, group = self.identify_review_group(page_count=2)
@@ -279,8 +302,10 @@ class WebTests(unittest.TestCase):
         word.add_paragraph("Synthetic translation.")
         def mocked_translation(args, **kwargs):
             word.save(args.output)
-            return {"usage": [("synthetic", SimpleNamespace(input_tokens=10, output_tokens=5,
-                    input_tokens_details=SimpleNamespace(cached_tokens=0)))]}
+            usage = SimpleNamespace(input_tokens=10, output_tokens=5,
+                                    input_tokens_details=SimpleNamespace(cached_tokens=0))
+            kwargs["report_usage"]("translation", "synthetic", usage, 0.1)
+            return {"usage": [("synthetic", usage)]}
         def fake_preview(source):
             key, target = storage.allocate("previews")
             target.write_bytes(data)
