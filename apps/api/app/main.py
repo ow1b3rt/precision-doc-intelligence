@@ -16,6 +16,7 @@ from sqlalchemy.orm import aliased
 from starlette.background import BackgroundTask
 
 from date_rules import apply_ad_dates, with_ad_dates
+from .corrections import correction_matches
 from .db import (Audit, Document, Job, LayoutTemplate, Notification, Person, ProfileFact, Session, SourcePage,
                  Translation, Upload, Usage, User, now)
 from .layouts import learn_approved_translation, template_from
@@ -577,7 +578,11 @@ def review_fact(person_id: UUID, identifier: UUID, body: FactReview, user=auth_d
         raise HTTPException(409, "Restore the workspace before reviewing profile facts")
     fact, _, _ = row
     if body.value is not None:
+        if body.value.strip() != fact.value:
+            fact.confirmed_from_translation_id = None
         fact.value = body.value.strip()
+    if body.status != "CONFIRMED":
+        fact.confirmed_from_translation_id = None
     fact.review_status, fact.reviewed_by, fact.reviewed_at = body.status, user.id, now()
     db.add(Audit(user_id=user.id, action="review_profile_fact", resource_id=fact.id))
     db.commit()
@@ -634,7 +639,7 @@ def versions(document_id: UUID, user=auth_dep, db=db_dep):
              .outerjoin(candidate, candidate.id == Translation.layout_candidate_id)
              .outerjoin(applied, applied.id == Translation.layout_template_id)
              .where(Translation.document_id == document_id).order_by(Translation.created_at.desc()).limit(100))
-    return [fields(row, "id version source_revision review_status review_notes model verification_method "
+    return [fields(row, "id version source_revision correction_base_id review_status review_notes model verification_method "
                         "layout_template_id layout_status profile_status profile_conflicts created_at")
             | {"has_preview": bool(row.preview_storage_key), "layout_candidate_status": candidate_status,
                "layout_version": layout_version} for row, candidate_status, layout_version in db.execute(query)]
@@ -674,12 +679,21 @@ def queue_preview(identifier: UUID, user=auth_dep, db=db_dep):
 
 
 @api.post("/documents/{document_id}/corrected-translation", status_code=201)
-def corrected_translation(document_id: UUID, file: UploadFile = File(), user=auth_dep, db=db_dep):
+def corrected_translation(document_id: UUID, file: UploadFile = File(),
+                          base_version_id: UUID | None = Form(None), user=auth_dep, db=db_dep):
     document = resource_for(db, user, Document, document_id)
     person_for(db, user, document.person_id, lock=True)
     db.refresh(document, with_for_update=True)
     if document.grouping_status != "CONFIRMED":
         raise HTTPException(409, "Confirm grouping before adding a corrected DOCX")
+    pages = snapshot(db, document.id)
+    base = None
+    if base_version_id is not None:
+        base = db.scalar(select(Translation).where(Translation.id == base_version_id, Translation.document_id == document.id))
+        if base is None:
+            raise HTTPException(404, "Base translation unavailable")
+        if base.source_revision != document.revision or base.source_pages != pages:
+            raise HTTPException(409, "Select a translation of the current source revision as the base")
     data = file.file.read(MAX_BYTES + 1)
     try:
         validate_word(data)
@@ -693,7 +707,8 @@ def corrected_translation(document_id: UUID, file: UploadFile = File(), user=aut
         with path.open("xb") as stream:
             stream.write(data)
         row = Translation(document_id=document.id, version=version + 1,
-                          source_revision=document.revision, source_pages=snapshot(db, document.id),
+                          source_revision=document.revision, source_pages=pages,
+                          correction_base_id=base.id if base else None,
                           layout_candidate_id=db.scalar(select(Translation.layout_candidate_id).where(
                               Translation.document_id == document.id, Translation.source_revision == document.revision,
                               Translation.layout_candidate_id.is_not(None)).order_by(Translation.version.desc()).limit(1)),
@@ -706,6 +721,43 @@ def corrected_translation(document_id: UUID, file: UploadFile = File(), user=aut
         path.unlink(missing_ok=True)
         raise
     return fields(row, "id version")
+
+
+def translation_corrections(db, person, document, row):
+    try:
+        return correction_matches(db, person, document, row)
+    except (ValueError, OSError):
+        raise HTTPException(422, "The Word versions could not be compared") from None
+
+
+@api.get("/translations/{identifier}/corrections")
+def list_corrections(identifier: UUID, user=auth_dep, db=db_dep):
+    row = translation_for(db, user, identifier)
+    document = resource_for(db, user, Document, row.document_id)
+    person = person_for(db, user, document.person_id)
+    result, _ = translation_corrections(db, person, document, row)
+    return result
+
+
+@api.post("/translations/{identifier}/corrections/{fact_id}/confirm")
+def confirm_correction(identifier: UUID, fact_id: UUID, user=auth_dep, db=db_dep):
+    row = translation_for(db, user, identifier)
+    document = resource_for(db, user, Document, row.document_id)
+    person = person_for(db, user, document.person_id, lock=True)
+    db.refresh(document, with_for_update=True)
+    if person.deleted_at or document.deleted_at:
+        raise HTTPException(404, "Translation unavailable")
+    _, matches = translation_corrections(db, person, document, row)
+    if fact_id not in matches:
+        raise HTTPException(409, "This correction no longer matches current profile evidence")
+    fact, value, saved = matches[fact_id]
+    if not saved:
+        fact.value, fact.review_status = value, "CONFIRMED"
+        fact.reviewed_by, fact.reviewed_at = user.id, now()
+        fact.confirmed_from_translation_id = row.id
+        db.add(Audit(user_id=user.id, action="confirm_docx_correction", resource_id=fact.id))
+        db.commit()
+    return fields(fact, "id review_status") | {"value": with_ad_dates(fact.value)}
 
 
 @api.get("/translations/{identifier}/source")

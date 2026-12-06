@@ -31,6 +31,8 @@ test("private navigation and document workspace", async ({ page, context }) => {
   let reviewStatus = "UNREVIEWED";
   let layoutApplied = false;
   let previewRequests = 0;
+  let corrected = false;
+  let correctionConfirmed = false;
   let fact: ProfileFact | undefined;
   await page.route("**/api/v1/**", async route => {
     const url = new URL(route.request().url());
@@ -63,7 +65,24 @@ test("private navigation and document workspace", async ({ page, context }) => {
           upload_id: "sample-upload", page: 1, current_revision: 1 } };
       return reply({ id: "translate" });
     }
-    if (path.endsWith("/translations")) return reply([{ id: "v1", version: 1, source_revision: 1, review_status: reviewStatus,
+    if (path.endsWith("/corrected-translation") && post) {
+      expect(route.request().postData()).toMatch(/name="base_version_id"\r\n\r\nv1/);
+      corrected = true;
+      return reply({ id: "v2", version: 2 });
+    }
+    if (path.endsWith("/corrections")) return reply({ base_version: 1, changes: [
+      { fact_id: "fact", label: "Citizenship number", before: "000713", after: "000731",
+        upload_id: "sample-upload", page: 1, confirmed: correctionConfirmed },
+    ] });
+    if (path.endsWith("/corrections/fact/confirm") && fact) {
+      correctionConfirmed = true;
+      fact = { ...fact, value: "000731", confirmed_from_translation_id: "v2" };
+      return reply({ id: "fact", value: fact.value, review_status: "CONFIRMED" });
+    }
+    if (path.endsWith("/translations")) return reply([
+      ...(corrected ? [{ id: "v2", version: 2, source_revision: 1, correction_base_id: "v1", review_status: "UNREVIEWED",
+        review_notes: "", has_preview: true }] : []),
+      { id: "v1", version: 1, source_revision: 1, review_status: reviewStatus,
       review_notes: "", has_preview: true, verification_method: "targeted", profile_conflicts: 1, layout_version: 1,
       layout_status: layoutApplied ? "APPLIED" : null,
       layout_candidate_status: layoutApplied ? null : reviewStatus === "APPROVED" ? "APPROVED" : "CANDIDATE" }]);
@@ -180,6 +199,16 @@ test("private navigation and document workspace", async ({ page, context }) => {
   await expect(page.getByText("Translation queued.")).toBeVisible();
   await page.getByRole("link", { name: "Preview and review" }).click();
   await expect(page.getByText("Template v1 applied")).toBeVisible();
+  await page.getByLabel("Corrected Word document").setInputFiles({
+    name: "corrected.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: Buffer.from("Synthetic upload"),
+  });
+  await page.getByRole("button", { name: "Add corrected version" }).click();
+  await expect(page.getByRole("heading", { name: "Review corrections" })).toBeVisible();
+  await expect(page.getByRole("cell", { name: "000731" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Page 1", exact: true })).toHaveAttribute("href", "/api/v1/uploads/sample-upload/pages/1");
+  await page.getByRole("button", { name: "Confirm Citizenship number in knowledge base" }).click();
+  await expect(page.getByText("Correction confirmed in the knowledge base.")).toBeVisible();
   await page.getByRole("link", { name: "Workspace", exact: false }).click();
   await page.getByRole("button", { name: "Export all" }).click();
   await expect(page.getByText("ZIP export queued.", { exact: false })).toBeVisible();

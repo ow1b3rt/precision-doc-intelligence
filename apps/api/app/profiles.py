@@ -200,7 +200,7 @@ def profile_sections(db, person_id):
         sections[fact.section]["facts"].append({
             "id": fact.id, "key": fact.field_key, "label": fact.label, "value": value,
             "extracted_value": with_ad_dates(fact.extracted_value), "review_status": fact.review_status,
-            "conflict": conflicted,
+            "conflict": conflicted, "confirmed_from_translation_id": fact.confirmed_from_translation_id,
             "source": {"document_id": document.id, "title": document.title, "revision": job.payload["revision"],
                        "upload_id": upload, "page": number, "current_revision": document.revision},
         })

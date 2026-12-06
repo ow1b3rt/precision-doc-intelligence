@@ -8,7 +8,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
-import { API, displayDate, request, upload, type DocumentRow, type Job, type Notice, type Original, type Person, type Profile, type ProfileFact, type SourcePage, type Version } from "./client";
+import { API, displayDate, request, upload, type CorrectionReview, type DocumentRow, type Job, type Notice, type Original, type Person, type Profile, type ProfileFact, type SourcePage, type UploadResult, type Version } from "./client";
 import { Pdf } from "./pdf";
 import { Button } from "./ui";
 
@@ -137,7 +137,7 @@ function UploadModal({ id, close }: { id: string; close: () => void }) {
   const [files, setFiles] = useState<File[]>([]);
   const [progress, setProgress] = useState<Record<number, number>>({});
   const [duplicates, setDuplicates] = useState("");
-  const saved = useRef(new Map<File, Awaited<ReturnType<typeof upload>>>());
+  const saved = useRef(new Map<File, UploadResult>());
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const options = new FormData(event.currentTarget);
@@ -152,7 +152,7 @@ function UploadModal({ id, close }: { id: string; close: () => void }) {
           data.set("defer", "true");
           data.set("reprocess", String(options.has("reprocess")));
           try {
-            result = await upload(`/people/${id}/uploads`, data, value => setProgress(previous => ({ ...previous, [index]: value })));
+            result = await upload<UploadResult>(`/people/${id}/uploads`, data, value => setProgress(previous => ({ ...previous, [index]: value })));
           } catch (cause) {
             throw new Error(`${file.name}: ${message(cause)}`);
           }
@@ -365,7 +365,8 @@ function ReviewScreen({ person, id }: { person: string; id: string }) {
         </div>
       </div>
       {action.status}
-      {version && <form key={version.id} className="panel stack" onSubmit={event => {
+      {version?.correction_base_id && <CorrectionPanel key={`corrections-${version.id}`} version={version} />}
+      {version && <form key={`review-${version.id}`} className="panel stack" onSubmit={event => {
         event.preventDefault();
         const data = new FormData(event.currentTarget);
         void action.run(() => request(`/translations/${version.id}/review`, "POST", { status: data.get("status"), notes: data.get("notes") }), "Review saved.");
@@ -375,14 +376,47 @@ function ReviewScreen({ person, id }: { person: string; id: string }) {
         </select></label><label>Reviewer notes<textarea name="notes" defaultValue={version.review_notes} maxLength={4000} /></label>
         <div><Button variant="primary" disabled={action.busy}>Save review</Button></div>
       </form>}
-      <form className="panel stack" onSubmit={event => {
+      <form key={`upload-${version?.id ?? "first"}`} className="panel stack" onSubmit={event => {
         event.preventDefault();
-        const data = new FormData(event.currentTarget);
-        void action.run(() => upload(`/documents/${id}/corrected-translation`, data, () => {}), "Corrected version added.");
+        const form = event.currentTarget;
+        const data = new FormData(form);
+        if (!data.get("base_version_id")) data.delete("base_version_id");
+        void action.run(async () => {
+          const corrected = await upload<{ id: string }>(`/documents/${id}/corrected-translation`, data, () => {});
+          form.reset();
+          setSelected(corrected.id);
+        }, "Corrected version added.");
       }}><label>Corrected Word document<input name="file" type="file" accept=".docx" required /></label>
+        {!!versions.data?.length && <label>Edited from<select name="base_version_id" defaultValue={version?.id ?? ""}>
+          <option value="">Save without comparing</option>
+          {versions.data.map(row => <option key={row.id} value={row.id}>Version {row.version} · source revision {row.source_revision}</option>)}
+        </select></label>}
         <div><Button disabled={action.busy}>Add corrected version</Button></div></form>
     </State>
   </div>;
+}
+
+function CorrectionPanel({ version }: { version: Version }) {
+  const endpoint = `/translations/${version.id}/corrections`;
+  const diff = useData<CorrectionReview>(endpoint);
+  const action = useAction();
+  return <section className="panel stack">
+    <h2>Review corrections</h2>
+    <State query={diff}>
+      {diff.data?.base_version != null && <p className="muted">Compared with Version {diff.data.base_version}. Confirm only values you’ve checked against the source.</p>}
+      {diff.data?.changes.length ? <div className="table-wrap"><table>
+        <thead><tr><th>Field</th><th>Before</th><th>Corrected</th><th>Source</th><th>Knowledge base</th></tr></thead>
+        <tbody>{diff.data.changes.map(change => <tr key={change.fact_id}>
+          <th scope="row">{change.label}</th><td>{change.before}</td><td>{change.after}</td>
+          <td><a href={`${API}/uploads/${change.upload_id}/pages/${change.page}`} target="_blank" rel="noreferrer">Page {change.page}</a></td>
+          <td>{change.confirmed ? <span className="pill">Confirmed</span> : <Button type="button" disabled={action.busy}
+            aria-label={`Confirm ${change.label} in knowledge base`} onClick={() => void action.run(() =>
+              request(`${endpoint}/${change.fact_id}/confirm`, "POST"), "Correction confirmed in the knowledge base.")}>Confirm</Button>}</td>
+        </tr>)}</tbody>
+      </table></div> : <p className="muted">No changes could be matched to a unique, current source fact.</p>}
+    </State>
+    {action.status}
+  </section>;
 }
 
 function ProfileFactRow({ fact, review, disabled }: {
@@ -392,6 +426,7 @@ function ProfileFactRow({ fact, review, disabled }: {
     <th scope="row">{fact.label}</th>
     <td>{fact.value}
       {fact.extracted_value !== fact.value && <small className="muted">Extracted value {fact.extracted_value}</small>}
+      {fact.confirmed_from_translation_id && <small className="muted">Confirmed from corrected DOCX</small>}
     </td>
     <td><a href={`${API}/uploads/${fact.source.upload_id}/pages/${fact.source.page}`} target="_blank" rel="noreferrer">
       {fact.source.title}, source page {fact.source.page}</a>

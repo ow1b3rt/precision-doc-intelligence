@@ -692,6 +692,74 @@ class WebTests(unittest.TestCase):
         self.assertEqual(main.event_snapshot(self.bob.cookies[security.COOKIE]), [])
         self.assertTrue(main.event_snapshot(self.alice.cookies[security.COOKIE]))
 
+    def test_corrected_docx_confirms_only_unique_current_profile_evidence(self):
+        person, source = self.confirmed_document(category="citizenship")
+        _, next_source = self.confirmed_document(person=person, category="citizenship")
+        _, foreign = self.confirmed_document(client=self.bob, category="citizenship")
+        endpoint = f"/api/v1/documents/{source['id']}"
+        profile = f"/api/v1/people/{person}/profile"
+
+        def word(name, number, repeated=False):
+            doc = Word()
+            doc.add_paragraph(f"Full name: {name}")
+            cells = doc.add_table(1, 2).rows[0].cells
+            cells[0].text, cells[1].text = "Citizenship no.", number
+            if repeated:
+                doc.add_paragraph(f"Full name: {name}")
+            return doc
+
+        def run(args, **kwargs):
+            entries = [
+                {"section": "identity", "field": "full_name", "label": "Full name", "value": "Synthetic Rame", "page": 1},
+                {"section": "identity", "field": "citizenship_number", "label": "Citizenship number", "value": "0012", "page": 1},
+            ]
+            kwargs["draft_artifact"][2](json.dumps({"facts": entries}).encode())
+            word("Synthetic Rame", "0012").save(args.output)
+            return {"usage": [("synthetic", None)]}
+
+        job = self.alice.post(endpoint + "/translate", json={"verify": False}).json()["id"]
+        with patch.object(worker.engine, "run", run), patch.object(worker, "preview", return_value=None):
+            worker.process(job)
+        base = self.alice.get(endpoint + "/translations").json()[0]
+
+        def upload(doc, version=None, url=endpoint, client=self.alice):
+            stream = io.BytesIO()
+            doc.save(stream)
+            return client.post(url + "/corrected-translation", data={"base_version_id": version} if version else {},
+                               files={"file": ("corrected.docx", stream.getvalue())})
+
+        self.assertEqual(upload(word("Other", "0021"), base["id"], f"/api/v1/documents/{foreign['id']}", self.bob).status_code, 404)
+        ambiguous = upload(word("Synthetic Rama", "0012", repeated=True), base["id"]).json()["id"]
+        self.assertEqual(self.alice.get(f"/api/v1/translations/{ambiguous}/corrections").json()["changes"], [])
+        revised = upload(word("Synthetic Rama", "0021"), base["id"])
+        self.assertEqual(revised.status_code, 201, revised.text)
+        correction = f"/api/v1/translations/{revised.json()['id']}/corrections"
+        result = self.alice.get(correction).json()
+        self.assertEqual(result["base_version"], base["version"])
+        self.assertEqual(len(result["changes"]), 2)
+        name = next(change for change in result["changes"] if change["label"] == "Full name")
+        self.assertEqual((name["before"], name["after"], name["upload_id"], name["page"]),
+                         ("Synthetic Rame", "Synthetic Rama", *source["pages"][0]))
+        self.assertEqual(self.bob.get(correction).status_code, 404)
+        confirm = f"{correction}/{name['fact_id']}/confirm"
+        self.assertEqual(self.bob.post(confirm).status_code, 404)
+        self.assertEqual(self.alice.post(confirm).json()["value"], "Synthetic Rama")
+        self.assertEqual(self.alice.post(confirm).status_code, 200)
+        facts = self.alice.get(profile).json()["sections"][0]["facts"]
+        saved = next(fact for fact in facts if fact["key"] == "full_name")
+        self.assertEqual((saved["value"], saved["extracted_value"], saved["review_status"]),
+                         ("Synthetic Rama", "Synthetic Rame", "CONFIRMED"))
+        self.assertEqual(saved["confirmed_from_translation_id"], revised.json()["id"])
+        self.assertEqual(next(fact for fact in facts if fact["key"] == "citizenship_number")["review_status"], "PROPOSED")
+        with main.Session() as db:
+            references = profiles.confirmed_references(db, SimpleNamespace(
+                person_id=UUID(person), document_id=UUID(next_source["id"]), payload={"pages": next_source["pages"]}))
+        self.assertEqual(references, {"full_name": "Synthetic Rama"})
+        self.alice.post(f"{profile}/facts/{name['fact_id']}/review",
+                        json={"status": "CONFIRMED", "value": "Newer Synthetic Reading"}).raise_for_status()
+        self.assertEqual(self.alice.post(confirm).status_code, 409)
+        self.assertEqual(self.alice.get(f"/api/v1/translations/{base['id']}/download").status_code, 200)
+
     def test_identification_keeps_pages_and_dispatch_recovers(self):
         from datetime import timedelta
 

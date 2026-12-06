@@ -137,6 +137,7 @@ class ProfileFact(Record, Base):
     review_status: Mapped[str] = mapped_column(String(24), default="PROPOSED")
     reviewed_by = mapped_column(ForeignKey("users.id"))
     reviewed_at = mapped_column(DateTime(timezone=True))
+    confirmed_from_translation_id = mapped_column(ForeignKey("translations.id", ondelete="SET NULL"))
 
 
 class Translation(Record, Base):
@@ -147,6 +148,7 @@ class Translation(Record, Base):
     version: Mapped[int] = mapped_column(Integer)
     source_revision: Mapped[int] = mapped_column(Integer)
     source_pages: Mapped[list] = mapped_column(JSON)
+    correction_base_id = mapped_column(ForeignKey("translations.id", ondelete="SET NULL"))
     model: Mapped[str] = mapped_column(String(120))
     prompt_hash: Mapped[str] = mapped_column(String(64))
     verification_enabled: Mapped[bool] = mapped_column(Boolean)

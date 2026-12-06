@@ -10,6 +10,12 @@ Reviewers can correct and confirm values or dismiss suggestions. The original ex
 
 Profile facts display complete, supported B.S. dates as A.D. only. Birth dates confirmed in either calendar match by their Gregorian day. The source value is preserved internally for evidence and verification.
 
+## Corrections from reviewed Word files
+
+When adding a corrected DOCX, select the translation version it was edited from. **Review corrections** compares explicitly labeled names, birth dates, citizenship numbers and national ID numbers in both versions. It suggests a change only when it can match the earlier reading to one profile fact from the same frozen source pages. Ambiguous, highlighted and unmatched fields can still be reviewed directly in the knowledge base.
+
+Confirm each change against its linked source page. Confirmation preserves the extracted reading, records the corrected version as provenance, and uses the same per-person verification rules as other confirmed facts. This comparison and confirmation run locally with no AI requests. Uploading a file or approving its overall translation review does not confirm individual facts.
+
 ## Reusable translation layouts
 
 1. Confirm the document grouping and translate it normally. The worker compares the source form's ruled geometry with layouts for the same document type and owner. This works with digital PDFs and sufficiently clear ruled scans.
@@ -22,4 +28,4 @@ Translation uses the recognized layout as guidance. The worker applies the saved
 
 ## Deployment
 
-Apply Alembic through revision `0c31b72fa46d` before restarting the API, dispatcher, and workers. These migrations add profile evidence and template tables, record automatic extraction outcomes, and support format signatures and layout candidates. Rolling back with saved layout candidates, or rolling back the original profile schema with standalone profile jobs, requires restoring an earlier database backup.
+Apply Alembic through revision `cb4c02ec92bb` before restarting the API, dispatcher, and workers. The correction migration adds optional links to the base translation and the version used to confirm each fact. Older corrected uploads have no recorded base version. Rolling back the correction migration removes these links while retaining DOCX versions and confirmed values. Rolling back with saved layout candidates, or rolling back the original profile schema with standalone profile jobs, requires restoring an earlier database backup.
