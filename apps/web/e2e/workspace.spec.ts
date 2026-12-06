@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import type { DocumentRow } from "../app/client";
 
 function samplePdf() {
   const stream = "BT /F1 20 Tf 20 100 Td (Synthetic preview) Tj ET";
@@ -80,10 +81,10 @@ test("private navigation and document workspace", async ({ page, context }) => {
   await page.getByRole("button", { name: "Upload 2 files" }).click();
   await expect(page.getByText("Upload processed.", { exact: false })).toBeVisible();
   await page.getByRole("button", { name: "Close", exact: true }).click();
-  await expect(page.getByText("review required")).toBeVisible();
+  await expect(page.getByText("Grouping Review Required")).toBeVisible();
   await page.getByRole("button", { name: "Edit grouping" }).click();
   await page.getByRole("checkbox", { name: document.title, exact: true }).check();
-  await page.getByRole("button", { name: "Confirm grouping" }).click();
+  await page.getByRole("button", { name: "Confirm grouping", exact: true }).click();
   await expect(page.getByText("confirmed", { exact: true })).toBeVisible();
 
   await page.getByRole("button", { name: "Translate again / queue" }).click();
@@ -115,4 +116,79 @@ test("private navigation and document workspace", async ({ page, context }) => {
   await expect(page.getByRole("main").getByText("Translation completed", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Sign out" }).click();
   await expect(page).toHaveURL(/\/login$/);
+});
+
+test("inspect and confirm one or several existing page groups", async ({ page, context }) => {
+  const person = { id: "group-person", full_name: "Grouping workspace", reference_code: "", created_at: "2026-01-01T00:00:00Z" };
+  const base = { document_type: "certificate", grouping_status: "REVIEW_REQUIRED", revision: 2,
+    translation_preferences: { auto: true, verify: true } };
+  const documents: DocumentRow[] = [
+    { ...base, id: "single", title: "Individual certificate", pages: [["back", 2], ["front", 1]],
+      latest: { id: "prior", version: 1, source_revision: 1, review_status: "APPROVED", review_notes: "", has_preview: false } },
+    { ...base, id: "bulk-a", title: "Selected certificate", pages: [["front", 2]] },
+    { ...base, id: "bulk-b", title: "Selected transcript", pages: [["back", 1]] },
+    { ...base, id: "manual", title: "Manual certificate", pages: [["front", 1]] },
+  ];
+  const calls: unknown[] = [];
+  await context.addCookies([{ name: "ndi_session", value: "synthetic", url: "http://localhost:3000", httpOnly: true }]);
+  await page.route("**/api/v1/**", async route => {
+    const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
+    if (path === "/auth/me") return route.fulfill({ json: { username: "operator", role: "operator", display_name: "Demo" } });
+    if (path === `/people/${person.id}`) return route.fulfill({ json: person });
+    if (path.endsWith("/documents")) return route.fulfill({ json: documents });
+    if (path.endsWith("/uploads")) return route.fulfill({ json: [
+      { id: "front", original_filename: "front.pdf", page_count: 2 },
+      { id: "back", original_filename: "back.pdf", page_count: 2 },
+    ] });
+    if (path.endsWith("/confirm-grouping")) {
+      const body = route.request().postDataJSON();
+      calls.push(body);
+      const jobs: string[] = [];
+      for (const item of body.documents) {
+        const row = documents.find(row => row.id === item.id)!;
+        row.grouping_status = "CONFIRMED";
+        if (body.translation === "always") {
+          jobs.push(`${row.id}-job`);
+          row.processing = "QUEUED";
+        }
+      }
+      return route.fulfill({ json: { jobs } });
+    }
+    return route.fulfill({ json: [] });
+  });
+  await page.goto(`/people/${person.id}`);
+  const individual = page.getByRole("row").filter({ hasText: "Individual certificate" });
+  await expect(individual.getByText("Grouping Review Required")).toBeVisible();
+  await individual.getByRole("button", { name: "Confirm & Translate" }).click();
+  const inspect = page.getByRole("dialog", { name: "Inspect page grouping" });
+  await expect(inspect.getByRole("listitem").getByRole("link")).toHaveText(["back.pdf, page 2", "front.pdf, page 1"]);
+  await expect(inspect.getByText("Verification enabled")).toBeVisible();
+  await inspect.getByRole("button", { name: "Close" }).click();
+  expect(calls).toHaveLength(0);
+  await individual.getByRole("button", { name: "Confirm & Translate" }).click();
+  await inspect.getByRole("button", { name: "Confirm & Translate" }).click();
+  await expect(individual.getByText("confirmed", { exact: true })).toBeVisible();
+  await expect(individual.getByText("queued", { exact: true })).toBeVisible();
+  await expect(individual.getByText("approved", { exact: true })).toBeVisible();
+  await expect(individual.getByRole("link", { name: "DOCX v1" })).toBeVisible();
+
+  await page.getByRole("checkbox", { name: "Select Selected certificate" }).check();
+  await page.getByRole("checkbox", { name: "Select Selected transcript" }).check();
+  await page.getByRole("button", { name: "Confirm & Translate selected" }).click();
+  const bulk = page.getByRole("dialog", { name: "Inspect selected page groups" });
+  await expect(bulk.getByRole("heading", { name: "Selected certificate" })).toBeVisible();
+  await expect(bulk.getByRole("heading", { name: "Selected transcript" })).toBeVisible();
+  await bulk.getByRole("button", { name: "Confirm & Translate" }).click();
+  await expect(page.getByText("Grouping Review Required")).toHaveCount(1);
+
+  const manual = page.getByRole("row").filter({ hasText: "Manual certificate" });
+  await manual.getByRole("button", { name: "Confirm & Translate" }).click();
+  await inspect.getByRole("button", { name: "Confirm grouping only" }).click();
+  await expect(manual.getByText("not queued", { exact: true })).toBeVisible();
+  await expect(manual.getByRole("button", { name: "Translate again / queue" })).toBeEnabled();
+  expect(calls).toEqual([
+    { documents: [{ id: "single", revision: 2 }], translation: "always" },
+    { documents: [{ id: "bulk-a", revision: 2 }, { id: "bulk-b", revision: 2 }], translation: "always" },
+    { documents: [{ id: "manual", revision: 2 }], translation: "none" },
+  ]);
 });

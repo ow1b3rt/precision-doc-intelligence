@@ -96,7 +96,9 @@ def identify(db, job):
                                        {"front_back": group.front_back, "batch_edge": edge}))
     for title, category, assignments, review, metadata in groups:
         document = Document(person_id=job.person_id, title=title, document_type=category,
-                            classification_metadata=metadata,
+                            classification_metadata=metadata | {"translation_preferences": {
+                                "auto": job.payload["auto"], "verify": job.payload["verify"],
+                            }},
                             grouping_status="REVIEW_REQUIRED" if review else "CONFIRMED")
         db.add(document)
         db.flush()

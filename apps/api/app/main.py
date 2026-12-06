@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
@@ -16,7 +17,8 @@ from starlette.background import BackgroundTask
 from .db import Audit, Document, Job, Notification, Person, Session, SourcePage, Translation, Upload, Usage, now
 from .security import COOKIE, CSRF_COOKIE, SECURE, authenticate, authenticated, database, find_session, issue_session, redis, same_origin
 from .storage import MAX_BYTES, allocate, path_for, render_page, save_stream, source_pdf, validate_word
-from .workspaces import person_for, queue, resource_for, snapshot, translate, validate_pages, visible_people, write_pages
+from .workspaces import (PENDING_JOB_STATUSES, grouping_preferences, pending_translation, person_for,
+                         queue, resource_for, snapshot, translate, validate_pages, visible_people, write_pages)
 
 app = FastAPI(title="Nepali Document Intelligence", docs_url=None, redoc_url=None, openapi_url=None)
 api = APIRouter(prefix="/api/v1")
@@ -88,6 +90,18 @@ class GroupInput(BaseModel):
 class Regroup(BaseModel):
     replaces: list[UUID] = Field(max_length=100)
     groups: list[GroupInput] = Field(min_length=1, max_length=100)
+    translation: Literal["auto", "none"] = "auto"
+    expected_revisions: dict[UUID, int] | None = None
+
+
+class GroupSelection(BaseModel):
+    id: UUID
+    revision: int = Field(ge=1)
+
+
+class ConfirmGroups(BaseModel):
+    documents: list[GroupSelection] = Field(min_length=1, max_length=100)
+    translation: Literal["auto", "always", "none"] = "auto"
 
 
 class TranslationInput(BaseModel):
@@ -321,12 +335,15 @@ def documents(person_id: UUID, offset: int = 0, user=auth_dep, db=db_dep):
     query = select(Document).where(Document.person_id == person_id, Document.deleted_at.is_(None))
     result = []
     for row in listing(db, query, offset):
+        pages = snapshot(db, row.id)
         latest = db.scalar(select(Translation).where(Translation.document_id == row.id)
                            .order_by(Translation.version.desc()).limit(1))
         latest_job = db.scalar(select(Job).where(Job.document_id == row.id, Job.job_type == "translation")
                                .order_by(Job.created_at.desc()).limit(1))
         result.append(fields(row, "id title document_type grouping_status revision created_at archived_at") |
-                      {"pages": snapshot(db, row.id),
+                      {"pages": pages,
+                       "translation_preferences": grouping_preferences(db, row, pages, TranslationInput().verify)
+                       if row.grouping_status == "REVIEW_REQUIRED" else None,
                        "latest": fields(latest, "id version review_status source_revision") if latest else None,
                        "processing": latest_job.status if latest_job else None})
     return result
@@ -354,36 +371,100 @@ def delete_document(document_id: UUID, user=auth_dep, db=db_dep):
 @api.post("/people/{person_id}/group")
 def regroup(person_id: UUID, body: Regroup, user=auth_dep, db=db_dep):
     person = person_for(db, user, person_id, lock=True)
+    if person.archived_at:
+        raise HTTPException(409, "Restore the workspace before confirming grouping")
     if len(set(body.replaces)) != len(body.replaces):
         raise HTTPException(422, "Duplicate document selection")
     replaced = [resource_for(db, user, Document, item) for item in body.replaces]
     if any(row.person_id != person_id for row in replaced):
         raise HTTPException(404, "Document unavailable")
+    if any(row.archived_at or row.grouping_status == "SUPERSEDED" for row in replaced):
+        raise HTTPException(409, "Select active document groups")
+    if body.expected_revisions is not None and body.expected_revisions != {row.id: row.revision for row in replaced}:
+        raise HTTPException(409, "Grouping changed. Reopen the editor to inspect the latest pages")
     selected = [page for group in body.groups for page in group.pages]
     validate_pages(db, person, selected)
-    previous = {tuple(page) for row in replaced for page in snapshot(db, row.id)}
+    previous_pages = [snapshot(db, row.id) for row in replaced]
+    previous = {tuple(page) for pages in previous_pages for page in pages}
     if previous and not previous.issubset({(str(key), number) for key, number in selected}):
         raise HTTPException(422, "Include every page from the replaced documents")
-    results = []
+    prior_options = [({tuple(page) for page in pages}, row.grouping_status,
+                      grouping_preferences(db, row, pages, TranslationInput().verify))
+                     for row, pages in zip(replaced, previous_pages)]
+    results, jobs = [], []
     for index, group in enumerate(body.groups):
+        pages = [[str(upload_id), number] for upload_id, number in group.pages]
+        assigned = {tuple(page) for page in pages}
+        contributors = [(status, options) for source, status, options in prior_options if source & assigned]
+        preferences = {"auto": bool(contributors) and all(options["auto"] for _, options in contributors),
+                       "verify": any(options["verify"] for _, options in contributors)
+                       if contributors else TranslationInput().verify}
+        changed = index >= len(replaced) or pages != previous_pages[index]
         if index < len(replaced):
             row = replaced[index]
-            db.execute(delete(SourcePage).where(SourcePage.document_id == row.id))
-            row.revision += 1
+            if changed:
+                db.execute(delete(SourcePage).where(SourcePage.document_id == row.id))
+                row.revision += 1
         else:
             row = Document(person_id=person_id)
             db.add(row)
         row.title, row.document_type = group.title, group.document_type
         row.grouping_status = "CONFIRMED"
-        row.classification_metadata = {"source": "manual_grouping"}
+        row.classification_metadata = {"source": "manual_grouping", "translation_preferences": preferences}
         db.flush()
-        write_pages(db, row, group.pages)
+        if changed:
+            write_pages(db, row, group.pages)
+        if (body.translation == "auto" and preferences["auto"]
+                and any(status == "REVIEW_REQUIRED" for status, _ in contributors)):
+            jobs.append(translation_after_confirmation(db, row, user.id, preferences["verify"]).id)
         results.append(row.id)
     for row in replaced[len(results):]:
         row.grouping_status = "SUPERSEDED"
     db.add(Audit(user_id=user.id, action="regroup_documents", resource_id=person.id))
     db.commit()
-    return {"documents": results}
+    return {"documents": results, "jobs": jobs}
+
+
+def translation_after_confirmation(db, document, user_id, verify):
+    existing = pending_translation(db, document.id)
+    if existing and existing.payload["revision"] != document.revision:
+        raise HTTPException(409, "An earlier grouping is still being translated")
+    return existing or translate(db, document, user_id, verify)
+
+
+@api.post("/people/{person_id}/confirm-grouping")
+def confirm_grouping(person_id: UUID, body: ConfirmGroups, user=auth_dep, db=db_dep):
+    person = person_for(db, user, person_id, lock=True)
+    if person.archived_at:
+        raise HTTPException(409, "Restore the workspace before confirming grouping")
+    identifiers = {item.id for item in body.documents}
+    if len(identifiers) != len(body.documents):
+        raise HTTPException(422, "Duplicate document selection")
+    rows = {row.id: row for row in db.scalars(select(Document).where(
+        Document.person_id == person_id, Document.id.in_(identifiers), Document.deleted_at.is_(None),
+    ))}
+    if rows.keys() != identifiers:
+        raise HTTPException(404, "Document unavailable")
+    jobs = []
+    for item in body.documents:
+        row = rows[item.id]
+        if (row.revision != item.revision or row.archived_at
+                or row.grouping_status not in {"REVIEW_REQUIRED", "CONFIRMED"}):
+            raise HTTPException(409, "Grouping changed or is unavailable. Refresh and inspect it again")
+        if row.grouping_status == "CONFIRMED":
+            continue
+        pages = snapshot(db, row.id)
+        validate_pages(db, person, [(UUID(upload_id), number) for upload_id, number in pages])
+        if not pages:
+            raise HTTPException(409, "Grouping contains no pages")
+        preferences = grouping_preferences(db, row, pages, TranslationInput().verify)
+        row.grouping_status = "CONFIRMED"
+        row.classification_metadata = (row.classification_metadata or {}) | {"translation_preferences": preferences}
+        db.add(Audit(user_id=user.id, action="confirm_grouping", resource_id=row.id))
+        if body.translation == "always" or (body.translation == "auto" and preferences["auto"]):
+            jobs.append(translation_after_confirmation(db, row, user.id, preferences["verify"]).id)
+    db.commit()
+    return {"documents": [item.id for item in body.documents], "jobs": jobs}
 
 
 @api.get("/documents/{document_id}/preview")
@@ -402,15 +483,11 @@ def source_preview(document_id: UUID, user=auth_dep, db=db_dep):
 @api.post("/documents/{document_id}/translate", status_code=202)
 def queue_translation(document_id: UUID, body: TranslationInput, user=auth_dep, db=db_dep):
     document = resource_for(db, user, Document, document_id)
-    person_for(db, user, document.person_id, lock=True)
+    person = person_for(db, user, document.person_id, lock=True)
     db.refresh(document)
-    if document.grouping_status != "CONFIRMED" or document.archived_at:
+    if document.grouping_status != "CONFIRMED" or document.archived_at or document.deleted_at or person.archived_at:
         raise HTTPException(409, "Confirm grouping before translation")
-    existing = db.scalar(select(Job).where(
-        Job.document_id == document.id, Job.job_type == "translation",
-        Job.status.in_(["QUEUED", "RUNNING", "RETRY_SCHEDULED", "CANCEL_REQUESTED"]),
-    ).limit(1))
-    if existing:
+    if pending_translation(db, document.id):
         raise HTTPException(409, "Translation already pending")
     job = translate(db, document, user.id, body.verify)
     db.commit()
@@ -554,17 +631,26 @@ def get_job(identifier: UUID, user=auth_dep, db=db_dep):
 
 @api.post("/jobs/{identifier}/retry", status_code=202)
 def retry(identifier: UUID, user=auth_dep, db=db_dep):
+    prior = job_for(db, user, identifier)
+    person = person_for(db, user, prior.person_id, lock=True)
     prior = job_for(db, user, identifier, True)
+    db.refresh(prior)
     if prior.status not in {"FAILED", "CANCELLED"}:
         raise HTTPException(409, "Job is not eligible for retry")
-    existing = db.scalar(select(Job).where(
-        Job.person_id == prior.person_id, Job.job_type == prior.job_type,
-        Job.status.in_(["QUEUED", "RUNNING", "RETRY_SCHEDULED", "CANCEL_REQUESTED"]),
-    ).limit(1))
+    document = db.get(Document, prior.document_id) if prior.document_id else None
+    if prior.job_type == "translation":
+        if (not document or document.deleted_at or document.archived_at or person.archived_at
+                or document.grouping_status != "CONFIRMED"):
+            raise HTTPException(409, "Confirm grouping before translation")
+        existing = pending_translation(db, document.id)
+    else:
+        existing = db.scalar(select(Job).where(
+            Job.person_id == prior.person_id, Job.job_type == prior.job_type,
+            Job.status.in_(PENDING_JOB_STATUSES),
+        ).limit(1))
     if existing:
         raise HTTPException(409, "A job of this type is already pending")
-    job = queue(db, prior.person_id, user.id, prior.job_type, dict(prior.payload),
-                db.get(Document, prior.document_id) if prior.document_id else None)
+    job = queue(db, prior.person_id, user.id, prior.job_type, dict(prior.payload), document)
     db.commit()
     return job_fields(job)
 

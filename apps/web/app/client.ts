@@ -40,7 +40,7 @@ export const displayDate = (value: string) =>
 
 export type Person = { id: string; full_name: string; reference_code: string; notes?: string; created_at: string; updated_at?: string; archived_at?: string };
 export type SourcePage = [string, number];
-export type DocumentRow = { id: string; title: string; document_type: string; grouping_status: string; revision: number; pages: SourcePage[]; latest?: Version; processing?: string; archived_at?: string; created_at?: string };
+export type DocumentRow = { id: string; title: string; document_type: string; grouping_status: string; revision: number; pages: SourcePage[]; latest?: Version; processing?: string; archived_at?: string; created_at?: string; translation_preferences?: { auto: boolean; verify: boolean } | null };
 export type Original = { id: string; original_filename: string; page_count: number };
 export type Job = { id: string; person_id: string; document_id?: string; job_type: string; current_stage: string; status: string; attempt_count: number; created_at: string };
 export type Notice = { id: string; job_id: string; title: string; read_at?: string; created_at: string };

@@ -4,7 +4,9 @@ from uuid import UUID
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from .db import Audit, Document, Job, Person, SourcePage, Upload
+from .db import Audit, Job, Person, SourcePage, Upload
+
+PENDING_JOB_STATUSES = ("QUEUED", "RUNNING", "RETRY_SCHEDULED", "CANCEL_REQUESTED")
 
 
 def visible_people(user):
@@ -16,7 +18,7 @@ def visible_people(user):
 
 def person_for(db, user, identifier, lock=False):
     query = visible_people(user).where(Person.id == identifier)
-    person = db.scalar(query.with_for_update() if lock else query)
+    person = db.scalar(query.with_for_update().execution_options(populate_existing=True) if lock else query)
     if not person:
         raise HTTPException(404, "Workspace not found")
     return person
@@ -69,3 +71,35 @@ def translate(db, document, user_id, verify):
     return queue(db, document.person_id, user_id, "translation",
                  {"pages": snapshot(db, document.id), "revision": document.revision, "verify": verify},
                  document)
+
+
+def pending_translation(db, document_id):
+    # The caller holds the workspace row lock until it commits the enqueue decision.
+    return db.scalar(select(Job).where(
+        Job.document_id == document_id, Job.job_type == "translation",
+        Job.status.in_(PENDING_JOB_STATUSES),
+    ).limit(1))
+
+
+def grouping_preferences(db, document, pages, default_verify):
+    saved = (document.classification_metadata or {}).get("translation_preferences")
+    if saved is not None:
+        return saved
+    if document.grouping_status != "REVIEW_REQUIRED":
+        return {"auto": False, "verify": default_verify}
+
+    # Older groups were written while their identification job was running. Recover
+    # the options only when every matching job agrees on them.
+    jobs = db.scalars(select(Job).where(
+        Job.person_id == document.person_id, Job.job_type == "segmentation",
+        Job.status == "SUCCEEDED", Job.started_at <= document.created_at,
+        Job.completed_at >= document.created_at,
+    ))
+    assigned = {tuple(page) for page in pages}
+    choices = {(job.payload["auto"], job.payload["verify"]) for job in jobs
+               if {"auto", "verify"} <= job.payload.keys()
+               and assigned.issubset({tuple(page) for page in job.payload["pages"]})}
+    if len(choices) == 1:
+        auto, verify = choices.pop()
+        return {"auto": auto, "verify": verify}
+    return {"auto": False, "verify": default_verify}

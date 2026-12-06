@@ -16,6 +16,8 @@ type User = { username: string; display_name: string; role: string };
 const loginSchema = z.object({ username: z.string().min(1).max(80), password: z.string().min(1).max(256) });
 const nameSchema = z.string().trim().min(1).max(160);
 const label = (value: string) => value.replaceAll("_", " ").toLowerCase();
+const groupingLabel = (value: string) => value === "REVIEW_REQUIRED" ? "Grouping Review Required" : label(value);
+const pendingTranslation = (value?: string) => ["QUEUED", "RUNNING", "RETRY_SCHEDULED", "CANCEL_REQUESTED"].includes(value ?? "");
 const message = (error: unknown) => error instanceof Error ? error.message : "The request could not be completed.";
 
 function useData<T>(path: string, refresh?: number) {
@@ -34,9 +36,9 @@ function useAction() {
   const [feedback, setFeedback] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  async function run(action: () => Promise<unknown>, success: string) {
+  async function run<T>(action: () => Promise<T>, success: string | ((result: T) => string)) {
     setBusy(true); setError(""); setFeedback("");
-    try { await action(); await cache.invalidateQueries(); setFeedback(success); }
+    try { const result = await action(); await cache.invalidateQueries(); setFeedback(typeof success === "string" ? success : success(result)); }
     catch (cause) { setError(message(cause)); }
     finally { setBusy(false); }
   }
@@ -191,6 +193,7 @@ function UploadModal({ id, close }: { id: string; close: () => void }) {
 function GroupModal({ person, originals, documents, close }: { person: string; originals: Original[]; documents: DocumentRow[]; close: () => void }) {
   type Group = { title: string; document_type: string; pages: SourcePage[] };
   const action = useAction();
+  const [existing] = useState(documents);
   const [replaces, setReplaces] = useState<string[]>([]);
   const [groups, setGroups] = useState<Group[]>([{ title: "", document_type: "unknown", pages: [] }]);
   const [active, setActive] = useState(0);
@@ -199,8 +202,15 @@ function GroupModal({ person, originals, documents, close }: { person: string; o
   function change(index: number, patch: Partial<Group>) {
     setGroups(groups.map((group, i) => i === index ? { ...group, ...patch } : group));
   }
+  const canSave = !action.busy && groups.every(group => group.title.trim() && group.pages.length);
+  async function save(translation: "auto" | "none") {
+    const expected_revisions = Object.fromEntries(existing.filter(row => replaces.includes(row.id))
+      .map(row => [row.id, row.revision]));
+    await request(`/people/${person}/group`, "POST", { replaces, groups, translation, expected_revisions });
+    close();
+  }
   return <Modal title="Correct document grouping" close={close}><div className="stack">
-    <fieldset><legend>Replace existing groups</legend>{documents.filter(doc => doc.grouping_status !== "SUPERSEDED").map(doc =>
+    <fieldset><legend>Replace existing groups</legend>{existing.filter(doc => !doc.archived_at && doc.grouping_status !== "SUPERSEDED").map(doc =>
       <label className="row" key={doc.id}><input type="checkbox" checked={replaces.includes(doc.id)} onChange={event => {
         if (event.target.checked) {
           setReplaces([...replaces, doc.id]);
@@ -237,9 +247,37 @@ function GroupModal({ person, originals, documents, close }: { person: string; o
         const swapped = [...pages]; [swapped[index + 1], swapped[index]] = [swapped[index], swapped[index + 1]]; change(active, { pages: swapped });
       }}>↓</Button>
     </li>)}</ol>
-    {action.status}<Button variant="primary" disabled={action.busy || groups.some(group => !group.title.trim() || !group.pages.length)}
-      onClick={() => void action.run(async () => { await request(`/people/${person}/group`, "POST", { replaces, groups }); close(); }, "Grouping saved.")}>Confirm grouping</Button>
+    <p className="muted">Confirming queues translation for groups with automatic translation enabled.</p>
+    {action.status}<div className="row">
+      <Button variant="primary" disabled={!canSave} onClick={() => void action.run(() => save("auto"), "Grouping saved.")}>Confirm grouping</Button>
+      <Button disabled={!canSave} onClick={() => void action.run(() => save("none"), "Grouping saved.")}>Confirm grouping only</Button>
+    </div>
   </div></Modal>;
+}
+
+function InspectGrouping({ documents, originals, close, confirm, busy, status }: {
+  documents: DocumentRow[]; originals: Original[]; close: () => void;
+  confirm: (translation: "always" | "none") => void; busy: boolean; status: ReactNode;
+}) {
+  return <Modal title={documents.length === 1 ? "Inspect page grouping" : "Inspect selected page groups"} close={close}>
+    {documents.map(row => <section key={row.id} className="stack">
+      <h3>{row.title}</h3>
+      <p className="muted">Verification {row.translation_preferences?.verify ? "enabled" : "disabled"}</p>
+      <ol className="stack">{row.pages.map(([uploadId, number]) => {
+        const name = originals.find(item => item.id === uploadId)?.original_filename ?? "Original";
+        const source = `${API}/uploads/${uploadId}/pages/${number}`;
+        return <li key={`${uploadId}-${number}`}>
+          <a href={source} target="_blank" rel="noreferrer" className="row">
+            <img className="thumb" src={source} alt="" loading="lazy" />{name}, page {number}
+          </a>
+        </li>;
+      })}</ol>
+    </section>)}
+    {status}<div className="row">
+      <Button variant="primary" disabled={busy} onClick={() => confirm("always")}>Confirm &amp; Translate</Button>
+      <Button disabled={busy} onClick={() => confirm("none")}>Confirm grouping only</Button>
+    </div>
+  </Modal>;
 }
 
 function Queue({ person }: { person?: string }) {
@@ -337,8 +375,21 @@ function PersonWorkspace({ id }: { id: string }) {
   const [verificationOverride, setVerify] = useState<boolean>();
   const verify = verificationOverride ?? settings.data?.verification_default ?? false;
   const [selection, setSelection] = useState<string[]>([]);
+  const [inspection, setInspection] = useState<DocumentRow[]>([]);
   const action = useAction();
+  const groupingAction = useAction();
   const router = useRouter();
+  const selectedForReview = documents.data?.filter(row => selection.includes(row.id) &&
+    row.grouping_status === "REVIEW_REQUIRED" && !row.archived_at) ?? [];
+  function confirmGrouping(translation: "always" | "none") {
+    void groupingAction.run(async () => {
+      const result = await request<{ jobs: string[] }>(`/people/${id}/confirm-grouping`, "POST", {
+        documents: inspection.map(({ id, revision }) => ({ id, revision })), translation,
+      });
+      setInspection([]);
+      return result;
+    }, result => result.jobs.length ? "Grouping confirmed. Translation queued." : "Grouping confirmed.");
+  }
   return <State query={person}>{person.data && <div className="stack">
     <Link href="/people">← People</Link>
     <div className="row between"><div><h1>{person.data.full_name}</h1><p className="muted">
@@ -347,28 +398,34 @@ function PersonWorkspace({ id }: { id: string }) {
         onClick={() => setModal("upload")}><UploadCloud size={18} /> Upload files</Button></div></div>
     <div className="row tabs" aria-label="Workspace sections">{["Documents", "Original uploads", "Translation history", "Activity"].map(name =>
       <Button key={name} variant="ghost" aria-pressed={name === tab} onClick={() => setTab(name)}>{name}</Button>)}</div>
-    {action.status}
+    {action.status}{inspection.length === 0 && groupingAction.status}
     {tab === "Documents" && <>
       <div className="row between"><span className="muted">{documents.data?.length ?? 0} documents</span><div className="row">
         <label className="row"><input type="checkbox" checked={verify} onChange={event => setVerify(event.target.checked)} /> Verify translation</label>
-        <Button onClick={() => setModal("group")} disabled={!originals.data?.length}>Edit grouping</Button>
+        <Button onClick={() => setModal("group")} disabled={!originals.data?.length || !!person.data.archived_at}>Edit grouping</Button>
+        {selectedForReview.length > 0 && <Button disabled={groupingAction.busy || !!person.data.archived_at || selectedForReview.length !== selection.length}
+          onClick={() => setInspection(selectedForReview)}>Confirm &amp; Translate selected</Button>}
         <Button disabled={action.busy} onClick={() => void action.run(() =>
           request(`/people/${id}/export`, "POST", { documents: selection.length ? selection : null }), "ZIP export queued. Follow it in Activity.")}>{selection.length ? "Export selected" : "Export all"}</Button></div></div>
       <State query={documents} empty={!documents.data?.length}><div className="panel table-wrap"><table>
-        <thead><tr><th>Select</th><th>Document</th><th>Original</th><th>Pages</th><th>Status</th><th>Translation</th><th>Actions</th></tr></thead>
+        <thead><tr><th>Select</th><th>Document</th><th>Original</th><th>Pages</th><th>Grouping</th><th>Translation</th><th>Human review</th><th>Actions</th></tr></thead>
         <tbody>{documents.data?.map(row => <tr key={row.id}>
           <td><input type="checkbox" aria-label={`Select ${row.title}`} checked={selection.includes(row.id)} onChange={event =>
             setSelection(event.target.checked ? [...selection, row.id] : selection.filter(value => value !== row.id))} /></td>
           <td><strong>{row.title}</strong><small className="muted">{row.document_type}</small>{row.created_at && <small className="muted">{displayDate(row.created_at)}</small>}</td>
           <td>{[...new Set(row.pages.map(page => page[0]))].map(uploadId => <div key={uploadId}><a href={`${API}/uploads/${uploadId}/download`}>
             {originals.data?.find(item => item.id === uploadId)?.original_filename ?? "Original"}</a></div>)}</td><td>{row.pages.length}</td>
-          <td><span className="pill">{label(row.grouping_status)}</span>{row.archived_at && <small>Archived</small>}{row.processing && <small>{label(row.processing)}</small>}</td>
-          <td>{row.latest ? <><a href={`${API}/translations/${row.latest.id}/download`}>DOCX v{row.latest.version}</a>
-            <small>{label(row.latest.review_status)}{row.latest.source_revision !== row.revision && " · Earlier grouping"}</small></> : "—"}</td>
+          <td><span className="pill">{groupingLabel(row.grouping_status)}</span>{row.archived_at && <small>Archived</small>}</td>
+          <td><span className="pill">{row.processing ? label(row.processing) : row.latest ? "available" : "not queued"}</span>
+            {row.latest && <small><a href={`${API}/translations/${row.latest.id}/download`}>DOCX v{row.latest.version}</a>
+              {row.latest.source_revision !== row.revision && " · Earlier grouping"}</small>}</td>
+          <td>{row.latest ? label(row.latest.review_status) : "—"}</td>
           <td><div className="row">
             <Link href={`/people/${id}/review/${row.id}`}>Preview and review</Link>
-            <Button disabled={action.busy || !!row.archived_at || row.grouping_status !== "CONFIRMED"} onClick={() => void action.run(() =>
-              request(`/documents/${row.id}/translate`, "POST", { verify }), "Translation queued.")}>Translate again / queue</Button>
+            {row.grouping_status === "REVIEW_REQUIRED" && <Button disabled={groupingAction.busy || !!row.archived_at || !!person.data?.archived_at}
+              onClick={() => setInspection([row])}>Confirm &amp; Translate</Button>}
+            {row.grouping_status === "CONFIRMED" && <Button disabled={action.busy || !!row.archived_at || !!person.data?.archived_at || pendingTranslation(row.processing)}
+              onClick={() => void action.run(() => request(`/documents/${row.id}/translate`, "POST", { verify }), "Translation queued.")}>Translate again / queue</Button>}
             <Button disabled={action.busy} onClick={() => void action.run(() => request(`/documents/${row.id}/archive`, "POST"),
               row.archived_at ? "Document restored." : "Document archived.")}>{row.archived_at ? "Restore" : "Archive"}</Button>
             <Button disabled={action.busy} onClick={() => setModal(`document:${row.id}`)}>Delete</Button>
@@ -384,6 +441,8 @@ function PersonWorkspace({ id }: { id: string }) {
     {tab === "Activity" && <Queue person={id} />}
     {modal === "upload" && <UploadModal id={id} close={() => setModal("")} />}
     {modal === "group" && <GroupModal person={id} originals={originals.data ?? []} documents={documents.data ?? []} close={() => setModal("")} />}
+    {inspection.length > 0 && <InspectGrouping documents={inspection} originals={originals.data ?? []}
+      close={() => setInspection([])} confirm={confirmGrouping} busy={groupingAction.busy} status={groupingAction.status} />}
     {modal === "edit" && <Modal title="Edit person" close={() => setModal("")}><form className="stack" onSubmit={event => {
       event.preventDefault();
       const data = new FormData(event.currentTarget);
