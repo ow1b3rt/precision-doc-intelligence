@@ -285,14 +285,25 @@ class WebTests(unittest.TestCase):
             key, target = storage.allocate("previews")
             target.write_bytes(data)
             return key
-        with patch.object(worker.engine, "run", mocked_translation), patch.object(worker, "preview", fake_preview):
+        with patch.object(worker.engine, "run", mocked_translation), patch.object(worker, "preview", side_effect=FileNotFoundError):
             worker.process(queued.json()["id"])
         versions = self.alice.get(f"/api/v1/documents/{document_id}/translations").json()
         self.assertEqual(len(versions), 1, self.alice.get(f"/api/v1/jobs/{queued.json()['id']}").text)
         translation = versions[0]["id"]
+        self.assertFalse(versions[0]["has_preview"])
         self.assertEqual(self.bob.get(f"/api/v1/translations/{translation}/preview").status_code, 404)
         self.assertEqual(self.bob.get(f"/api/v1/translations/{translation}/download").status_code, 404)
         self.assertTrue(self.alice.get(f"/api/v1/translations/{translation}/download").content.startswith(b"PK"))
+        preview_url = f"/api/v1/translations/{translation}/preview"
+        self.assertEqual(self.bob.post(preview_url).status_code, 404)
+        preview_job = self.alice.post(preview_url)
+        self.assertEqual(preview_job.status_code, 202)
+        self.assertEqual(self.alice.post(preview_url).status_code, 409)
+        with patch.object(worker.engine, "run") as engine, patch.object(worker, "preview", fake_preview):
+            worker.process(preview_job.json()["id"])
+            engine.assert_not_called()
+        self.assertEqual(self.alice.get(f"/api/v1/jobs/{preview_job.json()['id']}").json()["status"], "SUCCEEDED")
+        self.assertTrue(self.alice.get(preview_url).content.startswith(b"%PDF"))
         self.assertEqual(self.alice.post(f"/api/v1/translations/{translation}/review",
                                          json={"status": "APPROVED"}).json()["review_status"], "APPROVED")
         stream = io.BytesIO()

@@ -210,7 +210,7 @@ def process(identifier):
         job.attempt_count += 1
         job.started_at = job.heartbeat_at = now()
         job.current_stage = {"segmentation": "identifying_documents", "translation": "preparing_source",
-                             "export": "building_archive"}[job.job_type]
+                             "preview": "generating_preview", "export": "building_archive"}[job.job_type]
         attempt = job.attempt_count
 
     stop = threading.Event()
