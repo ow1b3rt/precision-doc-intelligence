@@ -10,4 +10,10 @@ People scope uploads, logical documents, versions, jobs and exports. Upload form
 
 Translation versions include `verification_method` when available. Values are `full`, `targeted` and `field_checks`. Usage records include `attempt_number`, `reasoning_tokens` and `processing_duration_ms` where available. These fields are nullable for historical records.
 
+`GET /api/v1/people/{person_id}/profile` returns the person's standard sections, confirmed values, source-linked evidence, and extraction job states. `POST /api/v1/people/{person_id}/profile/extractions` accepts `documents` with `id` and `revision`. It queues extraction for confirmed groupings and returns the newly queued `jobs`. `POST /api/v1/people/{person_id}/profile/facts/{id}/review` accepts `status` (`PROPOSED`, `CONFIRMED`, or `DISMISSED`) and an optional corrected `value`.
+
+Profile extraction states can originate from a standalone extraction or a translation. Translation versions expose `profile_status` (`EXTRACTED` or `FALLBACK_QUEUED` for new automatic extraction, and `UNAVAILABLE` on some earlier versions) and `profile_conflicts` (the number of common identity fields flagged by the comparison). The profile endpoint shows the current state of the fallback job.
+
+Document translation automatically selects approved layouts or saves clearly new formats as candidates. Translation versions report `layout_status` as `APPLIED` or `NEEDS_REVIEW`, and a saved candidate's state is available as `layout_candidate_status`. `layout_version` identifies the family version used or saved. Approval through the existing review endpoint promotes a candidate. The existing explicit layout-template endpoints and optional `layout_template_id` remain available to API clients. See [knowledge base and layouts](KNOWLEDGE_BASE.md).
+
 File routes return authorized bytes and support Range where backed by a FileResponse. SSE emits a snapshot of the signed-in user's notifications when it changes and periodically revalidates the session. List endpoints generally return the latest 100 results and support offsets where indicated by the schema.

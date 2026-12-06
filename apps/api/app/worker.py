@@ -16,11 +16,16 @@ from openai import APIStatusError, OpenAI
 from sqlalchemy import func, or_, select, update
 
 import main as engine
-from .db import Document, Job, Notification, Person, Session, Translation, Upload, Usage, now
+from date_rules import calendar_instructions
+from .db import Document, Job, LayoutTemplate, Notification, Person, ProfileFact, Session, Translation, Upload, Usage, now
+from .formats import source_signature
+from .layouts import find_format, layout_family, layout_instructions, remember_layout, standardize
+from .profiles import (ARTIFACT, Extraction, artifact_instructions, compare_facts, comparison_context, confirmed_references,
+                       extract_profile, extraction_states, profile_facts)
 from .quality import PROMPT as REGION_PROMPT, verification_regions
 from .segmentation import Assignment, BOUNDARY_INSTRUCTIONS, Boundary, segment
 from .storage import allocate, path_for, render_page, source_pdf, validate_word
-from .workspaces import translate, write_pages
+from .workspaces import PENDING_JOB_STATUSES, queue, translate, write_pages
 
 log = logging.getLogger(__name__)
 celery = Celery("documents", broker=os.getenv("REDIS_URL", "redis://localhost:6379/0"))
@@ -119,26 +124,73 @@ def perform_translation(db, job, progress, report_usage):
     model = os.getenv("OPENAI_MODEL") or engine.DEFAULT_MODEL
     verification_model = os.getenv("VERIFICATION_MODEL") or model
     prompt = (engine.ROOT / "prompts/system.md").read_text(encoding="utf-8")
+    document = db.get(Document, job.document_id)
+    person = db.get(Person, job.person_id)
+    family = layout_family(job.payload.get("document_type", document.document_type
+                           if document.revision == job.payload["revision"] else "unknown"))
+    owner_id = person.created_by
+    template_id = job.payload.get("layout_template_id")
+    template = db.get(LayoutTemplate, UUID(template_id)) if template_id else None
+    if template_id and (template is None or template.owner_id != owner_id or template.approval_status != "APPROVED"):
+        raise ValueError("Translation template unavailable")
     verify = job.payload["verify"]
     mode = os.getenv("VERIFICATION_MODE", "full").strip().lower()
     if verify and mode not in {"full", "targeted"}:
         raise ValueError("VERIFICATION_MODE must be full or targeted")
-    prompt_material = prompt
+    prompt_material = prompt + "\n\n" + calendar_instructions()
     if verify:
         prompt_material += (engine.ROOT / "prompts/verify.md").read_text(encoding="utf-8")
         if mode == "targeted":
             prompt_material += REGION_PROMPT.read_text(encoding="utf-8")
+    states = extraction_states(db, job.person_id, [job.document_id], excluding=job.id)
+    existing = states.get((job.document_id, job.payload["revision"]))
+    status = existing["status"] if existing is not None else None
+    will_extract = status not in (*PENDING_JOB_STATUSES, "SUCCEEDED")
+    references = confirmed_references(db, job)
+    captured = None
+    discrepancies = []
+    if status == "SUCCEEDED":
+        previous = db.scalars(select(ProfileFact).where(ProfileFact.job_id == existing["job_id"],
+                                                       ProfileFact.review_status != "DISMISSED"))
+        discrepancies = compare_facts(previous, references)
+
+    def accept_artifact(data):
+        nonlocal captured, discrepancies
+        if data is not None:
+            try:
+                captured = profile_facts(Extraction.model_validate_json(data), job)
+            except ValueError:
+                return
+            discrepancies = compare_facts(captured, references)
+
+    draft_artifact = None
+    if will_extract:
+        instructions = artifact_instructions()
+        prompt_material += instructions
+        draft_artifact = (ARTIFACT, instructions, accept_artifact)
     with tempfile.TemporaryDirectory() as folder:
         source, output = Path(folder) / "source.pdf", Path(folder) / "translation.docx"
         source_pdf(db, job.payload["pages"], source, max_bytes=engine.MAX_PDF_BYTES)
+        signature = source_signature(source) if template is None and family else None
+        candidate = None
+        if signature is not None:
+            match, _ = find_format(db, owner_id, family, signature)
+            if match is not None and match.approval_status == "APPROVED":
+                template = match
+        if template is not None:
+            instructions = layout_instructions(template.layout)
+            prompt += instructions
+            prompt_material += instructions
         result = engine.run(Namespace(source=source, output=output, model=model,
                                       verify=verify, overwrite=False, keep_remote=False),
                             progress=progress, system_prompt=prompt, verification_model=verification_model,
                             report_usage=report_usage,
-                            verification_plan=verification_regions if verify and mode == "targeted" else None)
+                            verification_plan=verification_regions if verify and mode == "targeted" else None,
+                            draft_artifact=draft_artifact, review_context=lambda: comparison_context(discrepancies))
         progress("generating_preview")
         generated = output.read_bytes()
         validate_word(generated)
+        generated, layout_status = standardize(generated, template.layout if template else None)
         key, path = allocate("translations")
         engine.save_docx(path, generated, False)
         try:
@@ -146,20 +198,60 @@ def perform_translation(db, job, progress, report_usage):
         except (OSError, ValueError, subprocess.SubprocessError):
             preview_key = None
         progress("finalizing")
+        profile_status = "EXTRACTED" if captured is not None else None
+        if will_extract and captured is None:
+            # Serialize with standalone extraction requests before locking the document.
+            person = db.scalar(select(Person).where(Person.id == job.person_id).with_for_update()
+                               .execution_options(populate_existing=True))
+            states = extraction_states(db, job.person_id, [job.document_id], excluding=job.id)
+            prior = states.get((job.document_id, job.payload["revision"]))
+            if prior is None or prior["status"] not in (*PENDING_JOB_STATUSES, "SUCCEEDED"):
+                source_snapshot = {"revision": job.payload["revision"], "pages": job.payload["pages"]}
+                db.refresh(document)
+                if not (person.deleted_at or person.archived_at or document.deleted_at or document.archived_at):
+                    queue(db, job.person_id, job.requested_by, "profile", source_snapshot, document)
+                    profile_status = "FALLBACK_QUEUED"
+        if template is None and signature is not None:
+            db.refresh(document)
+            if (not (document.deleted_at or document.archived_at) and document.grouping_status == "CONFIRMED"
+                    and document.revision == job.payload["revision"] and layout_family(document.document_type) == family):
+                recognized = remember_layout(db, owner_id, family, signature, generated)
+                if recognized is not None and recognized.approval_status == "CANDIDATE":
+                    candidate = recognized
         document = db.get(Document, job.document_id, with_for_update=True)
         version = db.scalar(select(func.max(Translation.version)).where(
             Translation.document_id == document.id)) or 0
         check = result.get("verification") if verify else None
+        if captured is not None:
+            db.add_all(captured)
         db.add(Translation(document_id=document.id, job_id=job.id, version=version + 1,
                            source_revision=job.payload["revision"], source_pages=job.payload["pages"],
                            model=result["usage"][0][0], verification_enabled=verify,
                            verification_method="full" if check == "completed" else check,
+                           profile_status=profile_status, profile_conflicts=len(discrepancies),
+                           layout_template_id=template.id if template else None, layout_status=layout_status,
+                           layout_candidate_id=candidate.id if candidate else None,
                            prompt_hash=hashlib.sha256(prompt_material.encode()).hexdigest(),
                            docx_storage_key=key, preview_storage_key=preview_key))
         if verify:
             title = {"field_checks": "Printed numeric fields checked", "targeted": "Targeted verification completed"}
             db.add(Notification(user_id=job.requested_by, job_id=job.id,
                                 title=title.get(check, "Verification completed")))
+
+
+def perform_profile(db, job, report_usage):
+    document = db.get(Document, job.document_id)
+    if document.deleted_at or document.person_id != job.person_id:
+        raise Cancelled
+    model = os.getenv("PROFILE_MODEL") or os.getenv("OPENAI_MODEL") or engine.DEFAULT_MODEL
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder) / "source.pdf"
+        source_pdf(db, job.payload["pages"], source, max_bytes=engine.MAX_PDF_BYTES)
+        if source.stat().st_size >= engine.MAX_PDF_BYTES:
+            raise ValueError("Profile source exceeds the PDF input limit")
+        logging.getLogger("openai").setLevel(logging.CRITICAL)
+        with OpenAI(timeout=int(os.getenv("API_TIMEOUT", "900")), max_retries=0) as client:
+            db.add_all(extract_profile(client, job, source, model, report_usage))
 
 
 def export(db, job):
@@ -193,7 +285,8 @@ def process(identifier):
         job.attempt_count += 1
         job.started_at = job.heartbeat_at = now()
         job.current_stage = {"segmentation": "identifying_documents", "translation": "preparing_source",
-                             "preview": "generating_preview", "export": "building_archive"}[job.job_type]
+                             "preview": "generating_preview", "export": "building_archive",
+                             "profile": "extracting_profile"}[job.job_type]
         attempt = job.attempt_count
 
     stop = threading.Event()
@@ -224,6 +317,8 @@ def process(identifier):
                 identify(db, job, report_usage)
             elif job.job_type == "translation":
                 perform_translation(db, job, lambda value: stage(identifier, attempt, value), report_usage)
+            elif job.job_type == "profile":
+                perform_profile(db, job, report_usage)
             elif job.job_type == "preview":
                 row = db.get(Translation, UUID(job.payload["translation_id"]))
                 source = path_for(row.docx_storage_key)
@@ -240,8 +335,8 @@ def process(identifier):
             job.current_stage = "completed"
             job.completed_at = now()
             record_usage(db, identifier, attempt, records)
-            db.add(Notification(user_id=job.requested_by, job_id=job.id,
-                                title=f"{job.job_type.capitalize()} completed"))
+            name = "Profile extraction" if job.job_type == "profile" else job.job_type.capitalize()
+            db.add(Notification(user_id=job.requested_by, job_id=job.id, title=f"{name} completed"))
     except Exception as exc:
         with Session.begin() as db:
             job = db.get(Job, identifier, with_for_update=True)
@@ -288,7 +383,7 @@ def dispatch():
             or_(Job.dispatched_at.is_(None), Job.dispatched_at < cutoff),
         ).limit(100).with_for_update(skip_locked=True)).all()
         for job in waiting:
-            channel = "provider" if job.job_type in {"segmentation", "translation"} else "documents"
+            channel = "provider" if job.job_type in {"segmentation", "translation", "profile"} else "documents"
             process.apply_async(args=[str(job.id)], queue=channel, retry=False)
             job.dispatched_at = now()
 

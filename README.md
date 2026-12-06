@@ -56,7 +56,7 @@ Inputs are PDF, JPG/JPEG, PNG, WebP, and TIFF. Images are wrapped in a PDF local
 
 The default final path is `output\document_english.docx`. V1 also saves `output\document_english_draft.docx`, including when the second pass fails. Set a custom final path with `-o path.docx`. Existing files require `--overwrite`.
 
-The prompts in `prompts/` cover printed and handwritten text, page structure, dates preserved in Bikram Sambat, and placeholders for non-text elements. They require native yellow Word run highlighting for uncertain text and a highlighted em dash for entirely unreadable text. The local validator checks the Word archive, editable body text, highlight colors, and Word comments. Compare the result with the source before official use. The local checks cannot measure translation accuracy, visual layout fidelity, or whether a particular span needed highlighting.
+The prompts in `prompts/` cover printed and handwritten text, page structure, date transcription, and placeholders for non-text elements. Complete, legible Bikram Sambat dates are rendered as locally computed Gregorian A.D. dates in the delivered Word document. Unreadable text and B.S. dates without a reliable A.D. conversion display a native yellow-highlighted em dash. The local validator checks the Word archive, editable body text, highlight colors, and Word comments. Compare the result with the source before official use.
 
 ## Troubleshooting
 

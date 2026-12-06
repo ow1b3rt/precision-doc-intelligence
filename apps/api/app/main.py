@@ -12,9 +12,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, or_, select, text, update
+from sqlalchemy.orm import aliased
 from starlette.background import BackgroundTask
 
-from .db import Audit, Document, Job, Notification, Person, Session, SourcePage, Translation, Upload, Usage, now
+from date_rules import apply_ad_dates, with_ad_dates
+from .db import (Audit, Document, Job, LayoutTemplate, Notification, Person, ProfileFact, Session, SourcePage,
+                 Translation, Upload, Usage, User, now)
+from .layouts import learn_approved_translation, template_from
+from .profiles import extraction_states, profile_query, profile_sections
 from .security import COOKIE, CSRF_COOKIE, SECURE, authenticate, authenticated, database, find_session, issue_session, redis, same_origin
 from .storage import MAX_BYTES, allocate, path_for, render_page, save_stream, source_pdf, validate_word
 from .workspaces import (PENDING_JOB_STATUSES, grouping_preferences, pending_translation, person_for,
@@ -106,6 +111,23 @@ class ConfirmGroups(BaseModel):
 
 class TranslationInput(BaseModel):
     verify: bool = os.getenv("VERIFY", "").lower() in {"1", "true", "yes", "on"}
+
+
+class QueueTranslationInput(TranslationInput):
+    layout_template_id: UUID | None = None
+
+
+class ProfileExtractionInput(BaseModel):
+    documents: list[GroupSelection] = Field(min_length=1, max_length=100)
+
+
+class FactReview(BaseModel):
+    status: Literal["PROPOSED", "CONFIRMED", "DISMISSED"]
+    value: str | None = Field(default=None, min_length=1, max_length=1000, pattern=r"\S")
+
+
+class TemplateInput(BaseModel):
+    name: str = Field(min_length=1, max_length=120, pattern=r"\S")
 
 
 class Review(BaseModel):
@@ -481,7 +503,7 @@ def source_preview(document_id: UUID, user=auth_dep, db=db_dep):
 
 
 @api.post("/documents/{document_id}/translate", status_code=202)
-def queue_translation(document_id: UUID, body: TranslationInput, user=auth_dep, db=db_dep):
+def queue_translation(document_id: UUID, body: QueueTranslationInput, user=auth_dep, db=db_dep):
     document = resource_for(db, user, Document, document_id)
     person = person_for(db, user, document.person_id, lock=True)
     db.refresh(document)
@@ -489,7 +511,14 @@ def queue_translation(document_id: UUID, body: TranslationInput, user=auth_dep, 
         raise HTTPException(409, "Confirm grouping before translation")
     if pending_translation(db, document.id):
         raise HTTPException(409, "Translation already pending")
-    job = translate(db, document, user.id, body.verify)
+    template_id = body.layout_template_id
+    if template_id is not None:
+        template = db.get(LayoutTemplate, template_id)
+        if template is None or template.owner_id != person.created_by or template.approval_status != "APPROVED":
+            raise HTTPException(404, "Translation template unavailable")
+        if template.document_type != document.document_type.strip().lower()[:80]:
+            raise HTTPException(409, "Select a template for this document type")
+    job = translate(db, document, user.id, body.verify, template_id)
     db.commit()
     return {"id": job.id}
 
@@ -502,12 +531,113 @@ def translation_for(db, user, identifier):
     return row
 
 
+@api.get("/people/{person_id}/profile")
+def person_profile(person_id: UUID, user=auth_dep, db=db_dep):
+    person_for(db, user, person_id)
+    return {"sections": profile_sections(db, person_id), "extractions": list(extraction_states(db, person_id).values())}
+
+
+@api.post("/people/{person_id}/profile/extractions", status_code=202)
+def queue_profile_extractions(person_id: UUID, body: ProfileExtractionInput, user=auth_dep, db=db_dep):
+    person = person_for(db, user, person_id, lock=True)
+    if person.archived_at:
+        raise HTTPException(409, "Restore the workspace before extracting profile facts")
+    identifiers = {item.id for item in body.documents}
+    if len(identifiers) != len(body.documents):
+        raise HTTPException(422, "Duplicate document selection")
+    rows = {row.id: row for row in db.scalars(select(Document).where(
+        Document.person_id == person_id, Document.id.in_(identifiers), Document.deleted_at.is_(None),
+    ))}
+    if rows.keys() != identifiers:
+        raise HTTPException(404, "Document unavailable")
+    existing = extraction_states(db, person_id, identifiers)
+    jobs = []
+    for item in body.documents:
+        row = rows[item.id]
+        if row.revision != item.revision or row.archived_at or row.grouping_status != "CONFIRMED":
+            raise HTTPException(409, "Select the current revision of a confirmed document")
+        prior = existing.get((row.id, row.revision))
+        if prior and prior["status"] in (*PENDING_JOB_STATUSES, "SUCCEEDED"):
+            continue
+        pages = snapshot(db, row.id)
+        if not pages:
+            raise HTTPException(409, "Document contains no source pages")
+        jobs.append(queue(db, person.id, user.id, "profile", {"revision": row.revision, "pages": pages}, row).id)
+    db.commit()
+    return {"jobs": jobs}
+
+
+@api.post("/people/{person_id}/profile/facts/{identifier}/review")
+def review_fact(person_id: UUID, identifier: UUID, body: FactReview, user=auth_dep, db=db_dep):
+    person = person_for(db, user, person_id, lock=True)
+    row = db.execute(profile_query(person_id).where(ProfileFact.id == identifier)).first()
+    if row is None:
+        raise HTTPException(404, "Profile fact unavailable")
+    if person.archived_at:
+        raise HTTPException(409, "Restore the workspace before reviewing profile facts")
+    fact, _, _ = row
+    if body.value is not None:
+        fact.value = body.value.strip()
+    fact.review_status, fact.reviewed_by, fact.reviewed_at = body.status, user.id, now()
+    db.add(Audit(user_id=user.id, action="review_profile_fact", resource_id=fact.id))
+    db.commit()
+    return fields(fact, "id review_status") | {"value": with_ad_dates(fact.value)}
+
+
+@api.get("/people/{person_id}/layout-templates")
+def layout_templates(person_id: UUID, offset: int = 0, document_type: str | None = Query(None, max_length=80),
+                     user=auth_dep, db=db_dep):
+    person = person_for(db, user, person_id)
+    query = select(LayoutTemplate).where(LayoutTemplate.owner_id == person.created_by, LayoutTemplate.approval_status == "APPROVED")
+    if document_type is not None:
+        query = query.where(LayoutTemplate.document_type == document_type.strip().lower()[:80])
+    return [fields(row, "id name document_type version") for row in listing(db, query, offset)]
+
+
+@api.post("/translations/{identifier}/layout-template")
+def save_layout_template(identifier: UUID, body: TemplateInput, user=auth_dep, db=db_dep):
+    translation = translation_for(db, user, identifier)
+    document = resource_for(db, user, Document, translation.document_id)
+    person = person_for(db, user, document.person_id, lock=True)
+    db.refresh(document)
+    db.refresh(translation, with_for_update=True)
+    category = document.document_type.strip().lower()[:80]
+    if (person.archived_at or document.deleted_at or document.archived_at or document.grouping_status != "CONFIRMED"
+            or translation.review_status != "APPROVED" or translation.source_revision != document.revision
+            or category in {"", "unknown"}):
+        raise HTTPException(409, "Use an approved translation from the current grouping with a named document type")
+    try:
+        layout, digest = template_from(path_for(translation.docx_storage_key).read_bytes())
+    except (ValueError, OSError):
+        raise HTTPException(422, "Word document cannot be used as a reusable layout") from None
+    db.scalar(select(User.id).where(User.id == person.created_by).with_for_update())
+    family = (LayoutTemplate.owner_id == person.created_by, LayoutTemplate.document_type == category)
+    name = body.name.strip()
+    existing = db.scalar(select(LayoutTemplate).where(*family, LayoutTemplate.name == name, LayoutTemplate.layout_hash == digest))
+    if existing:
+        return fields(existing, "id name document_type version")
+    version = (db.scalar(select(func.max(LayoutTemplate.version)).where(*family)) or 0) + 1
+    template = LayoutTemplate(owner_id=person.created_by, document_type=category, name=name, version=version,
+                              layout=layout, layout_hash=digest)
+    db.add(template)
+    db.flush()
+    db.add(Audit(user_id=user.id, action="save_layout_template", resource_id=template.id))
+    db.commit()
+    return fields(template, "id name document_type version")
+
+
 @api.get("/documents/{document_id}/translations")
 def versions(document_id: UUID, user=auth_dep, db=db_dep):
     resource_for(db, user, Document, document_id)
-    query = select(Translation).where(Translation.document_id == document_id)
-    return [fields(row, "id version source_revision review_status review_notes model verification_method created_at")
-            | {"has_preview": bool(row.preview_storage_key)} for row in listing(db, query)]
+    candidate, applied = aliased(LayoutTemplate), aliased(LayoutTemplate)
+    query = (select(Translation, candidate.approval_status, func.coalesce(applied.version, candidate.version))
+             .outerjoin(candidate, candidate.id == Translation.layout_candidate_id)
+             .outerjoin(applied, applied.id == Translation.layout_template_id)
+             .where(Translation.document_id == document_id).order_by(Translation.created_at.desc()).limit(100))
+    return [fields(row, "id version source_revision review_status review_notes model verification_method "
+                        "layout_template_id layout_status profile_status profile_conflicts created_at")
+            | {"has_preview": bool(row.preview_storage_key), "layout_candidate_status": candidate_status,
+               "layout_version": layout_version} for row, candidate_status, layout_version in db.execute(query)]
 
 
 @api.get("/translations/{identifier}/download")
@@ -553,6 +683,8 @@ def corrected_translation(document_id: UUID, file: UploadFile = File(), user=aut
     data = file.file.read(MAX_BYTES + 1)
     try:
         validate_word(data)
+        data = apply_ad_dates(data)
+        validate_word(data)
     except (ValueError, OSError):
         raise HTTPException(422, "Invalid or unsupported Word document") from None
     version = db.scalar(select(func.max(Translation.version)).where(Translation.document_id == document_id)) or 0
@@ -562,6 +694,9 @@ def corrected_translation(document_id: UUID, file: UploadFile = File(), user=aut
             stream.write(data)
         row = Translation(document_id=document.id, version=version + 1,
                           source_revision=document.revision, source_pages=snapshot(db, document.id),
+                          layout_candidate_id=db.scalar(select(Translation.layout_candidate_id).where(
+                              Translation.document_id == document.id, Translation.source_revision == document.revision,
+                              Translation.layout_candidate_id.is_not(None)).order_by(Translation.version.desc()).limit(1)),
                           model="manual", prompt_hash="", verification_enabled=False, docx_storage_key=key)
         db.add(row)
         db.flush()
@@ -589,8 +724,16 @@ def version_source(identifier: UUID, user=auth_dep, db=db_dep):
 @api.post("/translations/{identifier}/review")
 def review(identifier: UUID, body: Review, user=auth_dep, db=db_dep):
     row = translation_for(db, user, identifier)
+    document = resource_for(db, user, Document, row.document_id)
+    person = person_for(db, user, document.person_id, lock=True)
+    db.refresh(document)
+    db.refresh(row, with_for_update=True)
+    if document.deleted_at or person.deleted_at:
+        raise HTTPException(404, "Translation unavailable")
     row.review_status, row.review_notes = body.status, body.notes
     row.reviewed_by, row.reviewed_at = user.id, now()
+    if body.status == "APPROVED":
+        learn_approved_translation(db, person, document, row)
     db.add(Audit(user_id=user.id, action="review_translation", resource_id=row.id))
     db.commit()
     return fields(row, "id review_status review_notes")
@@ -638,11 +781,17 @@ def retry(identifier: UUID, user=auth_dep, db=db_dep):
     if prior.status not in {"FAILED", "CANCELLED"}:
         raise HTTPException(409, "Job is not eligible for retry")
     document = db.get(Document, prior.document_id) if prior.document_id else None
-    if prior.job_type == "translation":
+    if prior.job_type in {"translation", "profile"}:
         if (not document or document.deleted_at or document.archived_at or person.archived_at
                 or document.grouping_status != "CONFIRMED"):
             raise HTTPException(409, "Confirm grouping before translation")
-        existing = pending_translation(db, document.id)
+        if prior.job_type == "translation":
+            existing = pending_translation(db, document.id)
+        else:
+            if prior.payload["revision"] != document.revision:
+                raise HTTPException(409, "Extract profile facts from the current grouping")
+            state = extraction_states(db, person.id, [document.id]).get((document.id, document.revision))
+            existing = state and state["status"] in (*PENDING_JOB_STATUSES, "SUCCEEDED")
     else:
         existing = db.scalar(select(Job).where(
             Job.person_id == prior.person_id, Job.job_type == prior.job_type,

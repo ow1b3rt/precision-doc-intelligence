@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -17,9 +18,11 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.pool import StaticPool
 
-from apps.api.app import main, quality, security, storage, worker
-from apps.api.app.db import Base, Document, Job, SourcePage, Translation, User, now
+from apps.api.app import main, profiles, quality, security, storage, worker
+from apps.api.app.db import Base, Document, Job, LayoutTemplate, SourcePage, Translation, User, now
 from apps.api.app.security import ORIGIN, passwords
+from scripts import index_approved_layouts
+from test_layout_formats import sample_form
 
 
 class RedisPipeline:
@@ -109,6 +112,345 @@ class WebTests(unittest.TestCase):
     def translation_jobs(self, person):
         with main.Session() as db:
             return db.scalars(select(Job).where(Job.person_id == UUID(person), Job.job_type == "translation")).all()
+
+    def confirmed_document(self, client=None, person=None, *, category="land", page_count=1, source_bytes=None):
+        client = client or self.alice
+        if person is None:
+            person = client.post("/api/v1/people", json={"full_name": "Synthetic Workspace"}).json()["id"]
+        data = source_bytes
+        if data is None:
+            with pymupdf.open() as pdf:
+                for index in range(page_count):
+                    pdf.new_page().insert_text((72, 72), f"Synthetic {uuid4()} page {index + 1}")
+                data = pdf.tobytes()
+        uploaded = client.post(f"/api/v1/people/{person}/uploads", data={"single": True, "auto": False},
+                               files={"files": ("source.pdf", data, "application/pdf")})
+        self.assertEqual(uploaded.status_code, 202, uploaded.text)
+        worker.process(uploaded.json()["job_id"])
+        def document():
+            return next(row for row in client.get(f"/api/v1/people/{person}/documents").json()
+                        if row["pages"][0][0] == uploaded.json()["uploads"][0])
+        group = document()
+        response = client.post(f"/api/v1/people/{person}/group", json={"replaces": [group["id"]], "groups": [
+            {"title": "Synthetic source", "document_type": category, "pages": group["pages"]}], "translation": "none"})
+        self.assertEqual(response.status_code, 200, response.text)
+        return person, document()
+
+    def test_person_profile_extracts_and_reviews_evidence_without_cross_workspace_access(self):
+        person, first = self.confirmed_document(page_count=2)
+        _, second = self.confirmed_document(person=person)
+        other_person, foreign = self.confirmed_document(client=self.bob)
+        endpoint = f"/api/v1/people/{person}/profile"
+        def request(*groups):
+            return {"documents": [{key: group[key] for key in ("id", "revision")} for group in groups]}
+        self.assertEqual(self.bob.get(endpoint).status_code, 404)
+        self.assertEqual(self.bob.post(endpoint + "/extractions", json=request(first)).status_code, 404)
+        self.assertEqual(self.alice.post(endpoint + "/extractions", json=request(first, foreign)).status_code, 404)
+        self.assertEqual(self.alice.get(endpoint).json()["extractions"], [])
+        self.assertEqual(self.alice.post(endpoint + "/extractions", json=request({**first, "revision": 99})).status_code, 409)
+        initial = self.alice.post(endpoint + "/extractions", json=request(first, second))
+        self.assertEqual(initial.status_code, 202, initial.text)
+        jobs = initial.json()["jobs"]
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(self.alice.post(endpoint + "/extractions", json=request(first, second)).json()["jobs"], [])
+        with patch.object(worker.process, "apply_async") as send:
+            worker.dispatch()
+        self.assertEqual({args.kwargs["queue"] for args in send.call_args_list if args.kwargs["args"][0] in jobs}, {"provider"})
+
+        def extract(section, field, label, value, page):
+            return profiles.ExtractedFact(section=section, field=field, label=label, value=value, page=page)
+        facts = [
+            [extract("identity", "citizenship_number", "ID", "00071", 2),
+             extract("property", "other", "Plot 18 area", "2 ropani", 1),
+             extract("property", "other", "Registration date", "2080/01/22 B.S.", 1)],
+            [extract("identity", "citizenship_number", "Number", "00072", 1)],
+        ]
+        with patch.object(worker, "OpenAI") as provider:
+            client = provider.return_value.__enter__.return_value
+            client.files.create.return_value.id = "synthetic-profile-source"
+            client.responses.parse.side_effect = [SimpleNamespace(model="synthetic", usage=None,
+                output_parsed=profiles.Extraction(facts=items)) for items in facts]
+            for job in jobs:
+                worker.process(job)
+            self.assertEqual(client.responses.parse.call_count, 2)
+            self.assertTrue(all("Calendar rule for all dates" in call.kwargs["instructions"]
+                                for call in client.responses.parse.call_args_list))
+            self.assertEqual(client.with_options.return_value.files.delete.call_count, 2)
+        profile = self.alice.get(endpoint).json()
+        sections = {section["id"]: section for section in profile["sections"]}
+        self.assertEqual(list(sections), list(profiles.SECTIONS))
+        identity = {fact["value"]: fact for fact in sections["identity"]["facts"]}
+        evidence = identity["00071"]
+        self.assertEqual((evidence["label"], evidence["source"]["upload_id"], evidence["source"]["page"]),
+                         ("Citizenship number", first["pages"][0][0], 2))
+        self.assertTrue(all(row["conflict"] for row in identity.values()))
+        property_values = {row["label"]: row["value"] for row in sections["property"]["facts"]}
+        self.assertEqual(property_values, {"Plot 18 area": "2 ropani", "Registration date": "2023-05-05 A.D."})
+        self.assertEqual(sections["identity"]["confirmed"], [])
+        suffix = f"/facts/{evidence['id']}/review"
+        self.assertEqual(self.bob.post(f"/api/v1/people/{other_person}/profile" + suffix,
+                                       json={"status": "CONFIRMED"}).status_code, 404)
+        self.assertEqual(self.alice.post(endpoint + suffix, json={"status": "CONFIRMED", "value": "000710"}).status_code, 200)
+        self.assertEqual(self.alice.post(endpoint + f"/facts/{identity['00072']['id']}/review",
+                                         json={"status": "DISMISSED"}).status_code, 200)
+        saved = self.alice.get(endpoint).json()["sections"][0]
+        confirmed, = saved["confirmed"]
+        self.assertEqual((confirmed["value"], confirmed["conflict"]), ("000710", False))
+        self.assertEqual(next(row for row in saved["facts"] if row["id"] == evidence["id"])["extracted_value"], "00071")
+        self.assertEqual(self.alice.post(endpoint + "/extractions", json=request(first, second)).json()["jobs"], [])
+        regrouped = self.alice.post(f"/api/v1/people/{person}/group", json={"replaces": [first["id"]], "groups": [
+            {"title": "Renamed group", "document_type": "land", "pages": list(reversed(first["pages"]))}], "translation": "none"})
+        self.assertEqual(regrouped.status_code, 200)
+        pinned = next(row["source"] for row in self.alice.get(endpoint).json()["sections"][0]["facts"] if row["id"] == evidence["id"])
+        self.assertEqual((pinned["page"], pinned["revision"], pinned["current_revision"]), (2, first["revision"], first["revision"] + 1))
+
+    def test_invalid_profile_evidence_fails_atomically(self):
+        person, group = self.confirmed_document()
+        endpoint = f"/api/v1/people/{person}/profile"
+        job, = self.alice.post(endpoint + "/extractions", json={"documents": [{"id": group["id"],
+            "revision": group["revision"]}]}).json()["jobs"]
+        invalid = profiles.Extraction(facts=[profiles.ExtractedFact(section="identity", field="full_name",
+            label="Name", value="Synthetic Person", page=page) for page in (1, 2)])
+        with patch.object(worker, "OpenAI") as provider:
+            provider.return_value.__enter__.return_value.responses.parse.return_value = SimpleNamespace(
+                model="synthetic", usage=None, output_parsed=invalid)
+            worker.process(job)
+        profile = self.alice.get(endpoint).json()
+        self.assertEqual(profile["extractions"][0]["status"], "FAILED")
+        self.assertTrue(all(not group["facts"] for group in profile["sections"]))
+
+    def test_translation_extracts_profile_and_checks_only_confirmed_independent_values(self):
+        person, first = self.confirmed_document()
+        _, next_doc = self.confirmed_document(person=person, page_count=2)
+        other_person, other_doc = self.confirmed_document(client=self.bob)
+        endpoint = f"/api/v1/people/{person}/profile"
+        seen_notes = []
+        payload = {"facts": []}
+
+        def run(args, **kwargs):
+            name, instructions, accept = kwargs["draft_artifact"]
+            self.assertEqual(name, "profile.json")
+            self.assertIn("separate artifacts", instructions)
+            self.assertNotIn("000001", kwargs["system_prompt"] + instructions)
+            accept(json.dumps(payload).encode())
+            seen_notes.append(kwargs["review_context"]())
+            word = Word()
+            word.add_paragraph("Synthetic translated document")
+            word.save(args.output)
+            return {"usage": [("synthetic", None)], "verification": "completed" if args.verify else "disabled"}
+
+        def translate(client, document, value, *, page=1, verify=False):
+            payload["facts"] = [{"section": "identity", "field": "citizenship_number", "label": "Citizenship number",
+                                 "value": value, "page": page}]
+            queued = client.post(f"/api/v1/documents/{document['id']}/translate", json={"verify": verify})
+            self.assertEqual(queued.status_code, 202, queued.text)
+            return queued.json()["id"]
+
+        def approve(client, profile_endpoint):
+            fact = client.get(profile_endpoint).json()["sections"][0]["facts"][0]
+            self.assertEqual(client.post(profile_endpoint + f"/facts/{fact['id']}/review", json={"status": "CONFIRMED"}).status_code, 200)
+
+        with patch.object(worker.engine, "run", run), patch.object(worker, "preview", return_value=None), patch.object(worker, "OpenAI") as provider:
+            worker.process(translate(self.alice, first, "000001"))
+            approve(self.alice, endpoint)
+            worker.process(translate(self.bob, other_doc, "099999"))
+            approve(self.bob, f"/api/v1/people/{other_person}/profile")
+            job = translate(self.alice, next_doc, "000002", page=2, verify=True)
+            selection = {"documents": [{"id": next_doc["id"], "revision": next_doc["revision"]}]}
+            self.assertEqual(self.alice.post(endpoint + "/extractions", json=selection).json()["jobs"], [])
+            worker.process(job)
+            provider.assert_not_called()
+        self.assertEqual(seen_notes[:2], ["", ""])
+        self.assertIn('"previously_confirmed_value": "000001"', seen_notes[2])
+        self.assertIn('"source_pages": [2]', seen_notes[2])
+        self.assertNotIn("099999", seen_notes[2])
+        profile = self.alice.get(endpoint).json()
+        values = {fact["value"]: fact for fact in profile["sections"][0]["facts"]}
+        self.assertEqual(values["000002"]["source"]["page"], 2)
+        self.assertTrue(values["000002"]["conflict"])
+        self.assertEqual(values["000002"]["review_status"], "PROPOSED")
+        self.assertEqual(self.alice.post(endpoint + "/extractions", json=selection).json()["jobs"], [])
+        version, = self.alice.get(f"/api/v1/documents/{next_doc['id']}/translations").json()
+        self.assertEqual((version["profile_status"], version["profile_conflicts"]), ("EXTRACTED", 1))
+
+    def test_bad_automatic_profile_keeps_docx_and_queues_extraction_without_user_action(self):
+        person, document = self.confirmed_document()
+        endpoint = f"/api/v1/people/{person}/profile"
+        job = self.alice.post(f"/api/v1/documents/{document['id']}/translate", json={"verify": False}).json()["id"]
+
+        def run(args, **kwargs):
+            kwargs["draft_artifact"][2](b'{"facts":[{"page":0}]}')
+            word = Word()
+            word.add_paragraph("Synthetic translated document")
+            word.save(args.output)
+            return {"usage": [("synthetic", None)]}
+
+        with patch.object(worker.engine, "run", run), patch.object(worker, "preview", return_value=None):
+            worker.process(job)
+        self.assertEqual(self.alice.get(f"/api/v1/jobs/{job}").json()["status"], "SUCCEEDED")
+        version, = self.alice.get(f"/api/v1/documents/{document['id']}/translations").json()
+        self.assertEqual(version["profile_status"], "FALLBACK_QUEUED")
+        self.assertEqual(self.alice.get(f"/api/v1/translations/{version['id']}/download").status_code, 200)
+        profile = self.alice.get(endpoint).json()
+        self.assertEqual(profile["extractions"][0]["status"], "QUEUED")
+        self.assertTrue(all(not section["facts"] for section in profile["sections"]))
+        fallback = profile["extractions"][0]["job_id"]
+        with main.Session() as db:
+            self.assertEqual(db.get(Job, UUID(fallback)).payload, {"pages": document["pages"], "revision": document["revision"]})
+        duplicate = self.alice.post(endpoint + "/extractions", json={"documents": [{"id": document["id"], "revision": document["revision"]}]})
+        self.assertEqual(duplicate.json()["jobs"], [])
+        recovered = profiles.Extraction(facts=[profiles.ExtractedFact(section="identity", field="full_name",
+                                        label="Full name", value="Synthetic Person", page=1)])
+        with patch.object(worker, "OpenAI") as provider:
+            provider.return_value.__enter__.return_value.responses.parse.return_value = SimpleNamespace(
+                model="synthetic", usage=None, output_parsed=recovered)
+            worker.process(fallback)
+        profile = self.alice.get(endpoint).json()
+        self.assertEqual(profile["extractions"][0]["status"], "SUCCEEDED")
+        fact, = profile["sections"][0]["facts"]
+        self.assertEqual((fact["value"], fact["review_status"]), ("Synthetic Person", "PROPOSED"))
+
+    def test_layout_templates_are_versioned_content_free_and_owner_scoped(self):
+        person, source = self.confirmed_document()
+        same_owner, target = self.confirmed_document()
+        foreign_person, foreign = self.confirmed_document(client=self.bob)
+        _, wrong_category = self.confirmed_document(category="academic")
+        original_value = "Private synthetic owner value"
+        new_value = "New synthetic owner value"
+
+        def form(text, rows, width):
+            from docx.shared import Inches
+
+            doc = Word()
+            doc.sections[0].page_width = Inches(width)
+            doc.add_paragraph("Synthetic land record", style="Title")
+            table = doc.add_table(rows=rows, cols=2)
+            table.cell(0, 0).text = "Registered owner"
+            table.cell(0, 1).text = text
+            return doc
+
+        def corrected(word):
+            stream = io.BytesIO()
+            word.save(stream)
+            response = self.alice.post(f"/api/v1/documents/{source['id']}/corrected-translation",
+                                       files={"file": ("synthetic.docx", stream.getvalue())})
+            self.assertEqual(response.status_code, 201, response.text)
+            return response.json()["id"]
+
+        exemplar = corrected(form(original_value, 1, 7))
+        route = f"/api/v1/translations/{exemplar}/layout-template"
+        self.assertEqual(self.alice.post(route, json={"name": "Synthetic standard"}).status_code, 409)
+        self.assertEqual(self.bob.post(route, json={"name": "Blocked"}).status_code, 404)
+        self.alice.post(f"/api/v1/translations/{exemplar}/review", json={"status": "APPROVED"}).raise_for_status()
+        template = self.alice.post(route, json={"name": "Synthetic standard"}).json()
+        self.assertEqual(template["version"], 1)
+        self.assertEqual(self.alice.post(route, json={"name": "Synthetic standard"}).json()["id"], template["id"])
+        other = corrected(form(original_value, 2, 7))
+        self.alice.post(f"/api/v1/translations/{other}/review", json={"status": "APPROVED"}).raise_for_status()
+        variant = self.alice.post(f"/api/v1/translations/{other}/layout-template", json={"name": "Synthetic standard"}).json()
+        self.assertEqual(variant["version"], 2)
+        self.assertNotEqual(variant["id"], template["id"])
+        self.assertEqual(self.bob.get(f"/api/v1/people/{foreign_person}/layout-templates").json(), [])
+        self.assertEqual(self.bob.get(f"/api/v1/people/{person}/layout-templates").status_code, 404)
+        listed = self.alice.get(f"/api/v1/people/{same_owner}/layout-templates?document_type=land").json()
+        self.assertCountEqual([row["id"] for row in listed], [template["id"], variant["id"]])
+        options = {"layout_template_id": template["id"], "verify": False}
+        self.assertEqual(self.bob.post(f"/api/v1/documents/{foreign['id']}/translate", json=options).status_code, 404)
+        self.assertEqual(self.alice.post(f"/api/v1/documents/{wrong_category['id']}/translate", json=options).status_code, 409)
+        with main.Session() as db:
+            self.assertNotIn(original_value, str(db.get(LayoutTemplate, UUID(template["id"])).layout))
+
+        translation_url = f"/api/v1/documents/{target['id']}/translate"
+        def run(args, **kwargs):
+            self.assertIn("reusable editable Word layout", kwargs["system_prompt"])
+            self.assertNotIn(original_value, kwargs["system_prompt"])
+            form(new_value, 1, 8).save(args.output)
+            return {"usage": [("synthetic", None)]}
+
+        for chosen, expected in ((template, "APPLIED"), (variant, "NEEDS_REVIEW")):
+            job = self.alice.post(translation_url, json={**options, "layout_template_id": chosen["id"]}).json()["id"]
+            with patch.object(worker.engine, "run", run), patch.object(worker, "preview", return_value=None):
+                worker.process(job)
+            version = self.alice.get(f"/api/v1/documents/{target['id']}/translations").json()[0]
+            self.assertEqual((version["layout_template_id"], version["layout_status"]), (chosen["id"], expected))
+            downloaded = self.alice.get(f"/api/v1/translations/{version['id']}/download").content
+            rendered = Word(io.BytesIO(downloaded))
+            self.assertEqual(rendered.tables[0].cell(0, 1).text, new_value)
+            self.assertEqual(rendered.sections[0].page_width.inches, 7 if expected == "APPLIED" else 8)
+
+    def test_translation_recognizes_approved_formats_and_saves_new_candidates(self):
+        person, first = self.confirmed_document(source_bytes=sample_form(fill="Synthetic exemplar"))
+        _, before_approval = self.confirmed_document(person=person, source_bytes=sample_form(fill="Synthetic second instance"))
+        same_owner, after_approval = self.confirmed_document(category="Lal Purja", source_bytes=sample_form(
+            fill="Synthetic scanned owner", scale=0.85, offset=30, scanned=True))
+        _, new_edition = self.confirmed_document(person=person, source_bytes=sample_form(variant=2))
+        foreign_person, foreign = self.confirmed_document(client=self.bob, source_bytes=sample_form())
+
+        def translate(client, document, *, rows=1, width=7, expect_template=False):
+            from docx.shared import Inches
+
+            word = Word()
+            word.sections[0].page_width = Inches(width)
+            word.add_paragraph("Synthetic land record", style="Title")
+            word.add_table(rows, 2).cell(0, 1).text = "Synthetic current values"
+
+            def run(args, **kwargs):
+                self.assertEqual("reusable editable Word layout" in kwargs["system_prompt"], expect_template)
+                self.assertNotIn("Synthetic exemplar", kwargs["system_prompt"])
+                if kwargs["draft_artifact"]:
+                    kwargs["draft_artifact"][2](b'{"facts":[]}')
+                word.save(args.output)
+                return {"usage": [("synthetic", None)]}
+
+            response = client.post(f"/api/v1/documents/{document['id']}/translate", json={"verify": False})
+            self.assertEqual(response.status_code, 202, response.text)
+            with patch.object(worker.engine, "run", run), patch.object(worker, "preview", return_value=None):
+                worker.process(response.json()["id"])
+            self.assertEqual(client.get(f"/api/v1/jobs/{response.json()['id']}").json()["status"], "SUCCEEDED")
+            return client.get(f"/api/v1/documents/{document['id']}/translations").json()[0]
+
+        prototype = translate(self.alice, first)
+        self.assertEqual((prototype["layout_candidate_status"], prototype["layout_version"], prototype["layout_status"]),
+                         ("CANDIDATE", 1, None))
+        self.assertEqual(self.alice.get(f"/api/v1/people/{person}/layout-templates").json(), [])
+        pending = translate(self.alice, before_approval)
+        self.assertEqual((pending["layout_candidate_status"], pending["layout_version"]), ("CANDIDATE", 1))
+        self.alice.post(f"/api/v1/translations/{prototype['id']}/review", json={"status": "APPROVED"}).raise_for_status()
+        approved, = self.alice.get(f"/api/v1/people/{same_owner}/layout-templates?document_type=land").json()
+        result = translate(self.alice, after_approval, width=8, expect_template=True)
+        self.assertEqual((result["layout_template_id"], result["layout_status"], result["layout_version"]),
+                         (approved["id"], "APPLIED", 1))
+        data = self.alice.get(f"/api/v1/translations/{result['id']}/download").content
+        visible = Word(io.BytesIO(data))
+        self.assertEqual(visible.sections[0].page_width.inches, 7)
+        self.assertEqual(visible.tables[0].cell(0, 1).text, "Synthetic current values")
+        edition = translate(self.alice, new_edition, rows=2)
+        self.assertEqual((edition["layout_candidate_status"], edition["layout_version"], edition["layout_template_id"]),
+                         ("CANDIDATE", 2, None))
+        independent = translate(self.bob, foreign)
+        self.assertEqual((independent["layout_candidate_status"], independent["layout_version"]), ("CANDIDATE", 1))
+        self.assertEqual(self.bob.get(f"/api/v1/people/{foreign_person}/layout-templates").json(), [])
+
+    def test_index_reuses_legacy_template_after_matching_an_approved_exemplar(self):
+        person, source = self.confirmed_document(source_bytes=sample_form())
+        word = Word()
+        word.add_paragraph("Synthetic historic translation")
+        word.add_table(1, 2).cell(0, 0).text = "Synthetic field"
+        stream = io.BytesIO()
+        word.save(stream)
+        version = self.alice.post(f"/api/v1/documents/{source['id']}/corrected-translation",
+                                  files={"file": ("historic.docx", stream.getvalue())}).json()["id"]
+        with main.Session.begin() as db:
+            db.get(Translation, UUID(version)).review_status = "APPROVED"
+        saved = self.alice.post(f"/api/v1/translations/{version}/layout-template", json={"name": "Existing layout"}).json()
+        with patch("sys.argv", ["index_approved_layouts"]), patch("builtins.print"):
+            index_approved_layouts.main()
+        with main.Session() as db:
+            template, = db.scalars(select(LayoutTemplate)).all()
+            self.assertEqual((str(template.id), template.version), (saved["id"], 1))
+            self.assertIsNotNone(template.source_signature)
+            self.assertEqual(db.get(Translation, UUID(version)).layout_candidate_id, template.id)
+        self.assertEqual(self.alice.get(f"/api/v1/people/{person}/layout-templates").json(), [saved])
 
     def test_confirm_existing_group_queues_and_produces_docx_without_regrouping(self):
         person, group = self.identify_review_group(page_count=2)
@@ -332,9 +674,13 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.alice.post(f"/api/v1/translations/{translation}/review",
                                          json={"status": "APPROVED"}).json()["review_status"], "APPROVED")
         stream = io.BytesIO()
+        word.add_paragraph("Issue date 2080/01/01 B.S.")
         word.save(stream)
-        self.assertEqual(self.alice.post(f"/api/v1/documents/{document_id}/corrected-translation",
-                          files={"file": ("corrected.docx", stream.getvalue())}).json()["version"], 2)
+        corrected = self.alice.post(f"/api/v1/documents/{document_id}/corrected-translation",
+                                    files={"file": ("corrected.docx", stream.getvalue())}).json()
+        self.assertEqual(corrected["version"], 2)
+        downloaded = self.alice.get(f"/api/v1/translations/{corrected['id']}/download").content
+        self.assertEqual(Word(io.BytesIO(downloaded)).paragraphs[-1].text, "Issue date 2023-04-14 A.D.")
         export = self.alice.post(f"/api/v1/people/{person}/export", json={}).json()["id"]
         worker.process(export)
         self.assertEqual(self.bob.get(f"/api/v1/jobs/{export}/download").status_code, 404)

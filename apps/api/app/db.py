@@ -1,6 +1,6 @@
 import os
 from datetime import datetime, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, JSON, String, Text, UniqueConstraint, Uuid, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
@@ -89,8 +89,8 @@ class SourcePage(Record, Base):
 class Job(Record, Base):
     __tablename__ = "jobs"
     __table_args__ = (
-        CheckConstraint("(job_type IN ('translation', 'preview') AND document_id IS NOT NULL) OR "
-                        "(job_type IN ('segmentation', 'export') AND document_id IS NULL)"),
+        CheckConstraint("(job_type IN ('translation', 'preview', 'profile') AND document_id IS NOT NULL) OR "
+                        "(job_type IN ('segmentation', 'export') AND document_id IS NULL)", name="ck_jobs_document_kind"),
         CheckConstraint("attempt_count >= 0 AND max_attempts >= 1"),
     )
     person_id = mapped_column(ForeignKey("people.id"), index=True, nullable=False)
@@ -111,6 +111,34 @@ class Job(Record, Base):
     artifact_key: Mapped[str | None] = mapped_column(String(100))
 
 
+class LayoutTemplate(Record, Base):
+    __tablename__ = "layout_templates"
+    __table_args__ = (UniqueConstraint("owner_id", "document_type", "version"),
+                      UniqueConstraint("owner_id", "document_type", "name", "layout_hash"))
+    owner_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), index=True, nullable=False)
+    document_type: Mapped[str] = mapped_column(String(80))
+    name: Mapped[str] = mapped_column(String(120))
+    version: Mapped[int] = mapped_column(Integer)
+    layout: Mapped[dict] = mapped_column(JSON)
+    layout_hash: Mapped[str] = mapped_column(String(64))
+    source_signature: Mapped[dict | None] = mapped_column(JSON)
+    approval_status: Mapped[str] = mapped_column(String(20), default="APPROVED", server_default="APPROVED")
+
+
+class ProfileFact(Record, Base):
+    __tablename__ = "profile_facts"
+    job_id: Mapped[UUID] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True, nullable=False)
+    section: Mapped[str] = mapped_column(String(24))
+    field_key: Mapped[str] = mapped_column(String(100))
+    label: Mapped[str] = mapped_column(String(100))
+    extracted_value: Mapped[str] = mapped_column(Text)
+    value: Mapped[str] = mapped_column(Text)
+    source_page_order: Mapped[int] = mapped_column(Integer)
+    review_status: Mapped[str] = mapped_column(String(24), default="PROPOSED")
+    reviewed_by = mapped_column(ForeignKey("users.id"))
+    reviewed_at = mapped_column(DateTime(timezone=True))
+
+
 class Translation(Record, Base):
     __tablename__ = "translations"
     __table_args__ = (UniqueConstraint("document_id", "version"),)
@@ -123,6 +151,11 @@ class Translation(Record, Base):
     prompt_hash: Mapped[str] = mapped_column(String(64))
     verification_enabled: Mapped[bool] = mapped_column(Boolean)
     verification_method: Mapped[str | None] = mapped_column(String(24))
+    profile_status: Mapped[str | None] = mapped_column(String(24))
+    profile_conflicts: Mapped[int | None] = mapped_column(Integer)
+    layout_template_id = mapped_column(ForeignKey("layout_templates.id"))
+    layout_candidate_id = mapped_column(ForeignKey("layout_templates.id"))
+    layout_status: Mapped[str | None] = mapped_column(String(24))
     docx_storage_key: Mapped[str] = mapped_column(String(100), unique=True)
     preview_storage_key: Mapped[str | None] = mapped_column(String(100))
     review_status: Mapped[str] = mapped_column(String(24), default="UNREVIEWED")

@@ -147,7 +147,10 @@ class PipelineTests(unittest.TestCase):
         self.responses = 0
         self.fail_review = False
         self.review_regions = None
+        self.profile_artifact = None
+        self.payloads = []
         self.docx = make_docx(WD_COLOR_INDEX.YELLOW)
+        self.final_docx = None
         self.logs = self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(redirect_stderr(io.StringIO()))
         self.factory = self.enterContext(patch.object(main, 'OpenAI', side_effect=self.client))
@@ -170,6 +173,7 @@ class PipelineTests(unittest.TestCase):
         if route == '/v1/responses':
             self.responses += 1
             payload = json.loads(request.content)
+            self.payloads.append(payload)
             self.assertEqual(payload['model'], main.DEFAULT_MODEL)
             self.assertEqual(payload['tools'], [{'type': 'code_interpreter', 'container': 'cntr-test'}])
             self.assertFalse(payload['store'])
@@ -189,6 +193,9 @@ class PipelineTests(unittest.TestCase):
                 'type': 'container_file_citation', 'container_id': 'cntr-test',
                 'file_id': 'cfile-draft', 'filename': 'draft.docx', 'start_index': 0, 'end_index': 5,
             }]
+            if self.responses == 1 and self.profile_artifact is not None:
+                annotations.append({'type': 'container_file_citation', 'container_id': 'cntr-test',
+                                    'file_id': 'cfile-profile', 'filename': 'profile.json', 'start_index': 6, 'end_index': 11})
             return httpx.Response(200, json={
                 'model': main.DEFAULT_MODEL, 'status': 'completed',
                 'output': [{'type': 'message', 'content': [{
@@ -207,6 +214,10 @@ class PipelineTests(unittest.TestCase):
                 'data': [{'id': 'cfile-draft', 'path': '/mnt/data/draft.docx'}], 'has_more': True,
                 'last_id': 'cfile-draft',
             })
+        if route.endswith('/cfile-profile/content'):
+            return httpx.Response(200, content=self.profile_artifact)
+        if route.endswith('/cfile-final/content') and self.final_docx is not None:
+            return httpx.Response(200, content=self.final_docx)
         if route.endswith('/content'):
             return httpx.Response(200, content=self.docx)
         self.fail(f'Unexpected route {route}')
@@ -232,6 +243,22 @@ class PipelineTests(unittest.TestCase):
             ('DELETE', '/v1/containers/cntr-test'), ('DELETE', '/v1/files/file-source'),
         ])
 
+    def test_master_date_rule_formats_both_draft_and_verified_output(self):
+        def document_with(text):
+            document = Document()
+            document.add_paragraph(text)
+            buffer = io.BytesIO()
+            document.save(buffer)
+            return buffer.getvalue()
+
+        self.docx = document_with('Issued 2080/01/01 B.S.')
+        self.final_docx = document_with('Issued 2080/01/22 B.S. (2023-05-06 A.D.)')
+        main.run(self.args)
+        self.assertEqual([Document(path).paragraphs[0].text for path in (self.draft, self.output)], [
+            'Issued 2023-04-14 A.D.', 'Issued 2023-05-05 A.D.',
+        ])
+        self.assertTrue(all('Calendar rule for all dates' in payload['instructions'] for payload in self.payloads))
+
     def test_targeted_verification_uses_crops_without_reattaching_source(self):
         self.review_regions = [{'type': 'input_text', 'text': 'Source page 1'},
                                {'type': 'input_image', 'detail': 'high', 'image_url': 'data:image/jpeg;base64,eA=='}]
@@ -241,6 +268,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result['verification'], 'targeted')
         self.assertEqual([record[0] for record in records], ['translation', 'verification_regions'])
         self.assertEqual(records[1][2].output_tokens_details.reasoning_tokens, 3)
+        self.assertIn('Calendar rule for all dates', self.payloads[1]['instructions'])
         self.assertEqual(self.output.read_bytes(), self.docx)
 
     def test_field_checks_skip_the_second_provider_request(self):
@@ -248,6 +276,53 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result['verification'], 'field_checks')
         self.assertEqual(self.responses, 1)
         self.assertEqual(self.output.read_bytes(), self.docx)
+
+    def test_field_verification_sees_the_original_date_and_delivery_shows_only_ad(self):
+        word = Document()
+        word.add_paragraph('Issued 2080/01/01 B.S.')
+        buffer = io.BytesIO()
+        word.save(buffer)
+        self.docx = buffer.getvalue()
+
+        def verify_fields(_source, raw_draft):
+            self.assertEqual(Document(io.BytesIO(raw_draft)).paragraphs[0].text, 'Issued 2080/01/01 B.S.')
+            return SimpleNamespace(regions=[])
+
+        result = main.run(self.args, verification_plan=verify_fields)
+        self.assertEqual(result['verification'], 'field_checks')
+        self.assertEqual(self.responses, 1)
+        self.assertEqual(Document(self.output).paragraphs[0].text, 'Issued 2023-04-14 A.D.')
+
+    def test_profile_artifact_is_downloaded_from_the_same_translation_response(self):
+        self.args.verify = False
+        self.profile_artifact = b'{"facts":[]}'
+        artifacts = []
+        main.run(self.args, draft_artifact=('profile.json', 'Synthetic profile prompt', artifacts.append))
+        self.assertEqual(self.responses, 1)
+        self.assertEqual(artifacts, [self.profile_artifact])
+        self.assertIn('profile.json', self.payloads[0]['input'][0]['content'][-1]['text'])
+        self.assertEqual(self.output.read_bytes(), self.docx)
+
+    def test_oversized_profile_artifact_does_not_fail_translation(self):
+        self.args.verify = False
+        self.profile_artifact = b'x' * 256_001
+        artifacts = []
+        main.run(self.args, draft_artifact=('profile.json', 'Synthetic profile prompt', artifacts.append))
+        self.assertEqual(artifacts, [None])
+        self.assertEqual(self.responses, 1)
+        self.assertEqual(self.output.read_bytes(), self.docx)
+
+    def test_ocr_disagreement_uses_existing_full_verification_call_only(self):
+        self.profile_artifact = b'{"facts":[]}'
+        context = 'Synthetic confirmed reference: 000712'
+        result = main.run(self.args, draft_artifact=('profile.json', 'Synthetic profile prompt', lambda _: None),
+                          review_context=lambda: context,
+                          verification_plan=lambda *_: self.fail('A flagged discrepancy must not skip source verification'))
+        self.assertEqual(self.responses, 2)
+        self.assertEqual(result['verification'], 'completed')
+        self.assertNotIn(context, json.dumps(self.payloads[0]))
+        self.assertIn(context, self.payloads[1]['input'][0]['content'][-1]['text'])
+        self.assertNotIn('Synthetic profile prompt', self.payloads[1]['instructions'])
 
     def test_existing_draft_blocks_api(self):
         self.draft.parent.mkdir()

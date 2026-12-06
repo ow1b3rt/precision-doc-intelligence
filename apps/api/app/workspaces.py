@@ -67,10 +67,13 @@ def queue(db, person_id, user_id, kind, payload, document=None):
     return job
 
 
-def translate(db, document, user_id, verify):
-    return queue(db, document.person_id, user_id, "translation",
-                 {"pages": snapshot(db, document.id), "revision": document.revision, "verify": verify},
-                 document)
+def translate(db, document, user_id, verify, layout_template_id=None):
+    payload = {"pages": snapshot(db, document.id), "revision": document.revision, "verify": verify}
+    if document.document_type.strip().lower() not in {"", "unknown"}:
+        payload["document_type"] = document.document_type
+    if layout_template_id is not None:
+        payload["layout_template_id"] = str(layout_template_id)
+    return queue(db, document.person_id, user_id, "translation", payload, document)
 
 
 def pending_translation(db, document_id):

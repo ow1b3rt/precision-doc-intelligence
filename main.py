@@ -18,6 +18,8 @@ from PIL import Image, ImageOps
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
+from date_rules import apply_ad_dates, calendar_instructions
+
 ROOT = Path(__file__).resolve().parent
 DEFAULT_MODEL = 'gpt-6.2-astra'
 API_URL = 'https://api.openai.com/v1'
@@ -112,7 +114,20 @@ def save_docx(path: Path, data: bytes, overwrite: bool) -> None:
             os.link(pending, path)
 
 
-def download(client, response, container: str, filename: str) -> bytes:
+def download(client, response, container: str, filename: str, *, limit=None) -> bytes:
+    files = client.containers.files
+
+    def retrieve(identifier):
+        if limit is None:
+            return files.content.retrieve(identifier, container_id=container).content
+        with files.content.with_streaming_response.retrieve(identifier, container_id=container) as body:
+            data = bytearray()
+            for chunk in body.iter_bytes(chunk_size=16_384):
+                if len(data) + len(chunk) > limit:
+                    raise RuntimeError('Supplementary artifact exceeds its size limit')
+                data.extend(chunk)
+            return bytes(data)
+
     for item in response.output:
         if item.type != 'message':
             continue
@@ -123,14 +138,12 @@ def download(client, response, container: str, filename: str) -> bytes:
                 if (citation.type == 'container_file_citation'
                         and citation.container_id == container
                         and Path(citation.filename).name == filename):
-                    return client.containers.files.content.retrieve(
-                        citation.file_id, container_id=container
-                    ).content
+                    return retrieve(citation.file_id)
 
     # SDK iteration follows all pages. Some responses omit the artifact citation.
-    for file in client.containers.files.list(container_id=container):
+    for file in files.list(container_id=container):
         if file.path == f'/mnt/data/{filename}':
-            return client.containers.files.content.retrieve(file.id, container_id=container).content
+            return retrieve(file.id)
     raise RuntimeError(f'Expected {filename} was not generated')
 
 
@@ -145,7 +158,7 @@ def token_cost(model, usage):
 
 
 def generate(client, model, source_id, container, prompt, task, filename, usages, *,
-             report_usage=None, operation='translation', regions=None):
+             report_usage=None, operation='translation', regions=None, extra_artifact=None):
     file_input = {'type': 'input_file', 'file_id': source_id}
     if model.startswith(('gpt-6', 'gpt-5.6')):
         file_input['detail'] = 'high'
@@ -164,6 +177,13 @@ def generate(client, model, source_id, container, prompt, task, filename, usages
         raise RuntimeError('OpenAI response did not complete')
     data = download(client, response, container, filename)
     validate_docx(data)
+    if extra_artifact is not None:
+        name, receive = extra_artifact
+        try:
+            artifact = download(client.with_options(timeout=30, max_retries=0), response, container, name, limit=256_000)
+        except (OpenAIError, RuntimeError):
+            artifact = None
+        receive(artifact)
     return data
 
 
@@ -188,7 +208,7 @@ def report(usages, started, verification, output):
 
 
 def run(args, *, progress=None, system_prompt=None, verification_model=None, report_usage=None,
-        verification_plan=None):
+        verification_plan=None, draft_artifact=None, review_context=None):
     cli = progress is None
     if cli:
         load_dotenv(ROOT / '.env', override=False)
@@ -218,7 +238,8 @@ def run(args, *, progress=None, system_prompt=None, verification_model=None, rep
 
     started = time.monotonic()
     pdf, pages = prepare(source)
-    prompt = system_prompt or (ROOT / 'prompts/system.md').read_text(encoding='utf-8')
+    calendar_rule = calendar_instructions()
+    prompt = (system_prompt or (ROOT / 'prompts/system.md').read_text(encoding='utf-8')) + '\n\n' + calendar_rule
     review = (ROOT / 'prompts/verify.md').read_text(encoding='utf-8') if verify else ''
     if cli:
         print(f'Model {model} | Input {source.name} | Pages {pages}', flush=True)
@@ -237,29 +258,38 @@ def run(args, *, progress=None, system_prompt=None, verification_model=None, rep
                 name='nepali-document-translation', file_ids=[file_id]
             ).id
             progress('translating')
+            task = 'Translate the attached source. Save /mnt/data/draft.docx.'
+            draft_prompt, extra_artifact = prompt, None
+            if draft_artifact is not None:
+                name, instructions, receive = draft_artifact
+                task += f' Also save /mnt/data/{name} as requested in the instructions.'
+                draft_prompt += '\n\n' + instructions
+                extra_artifact = (name, receive)
             data = generate(
-                client, model, file_id, container, prompt,
-                'Translate the attached source. Save /mnt/data/draft.docx.', 'draft.docx', usages,
-                report_usage=report_usage,
+                client, model, file_id, container, draft_prompt,
+                task, 'draft.docx', usages, report_usage=report_usage, extra_artifact=extra_artifact,
             )
             if verify:
-                save_docx(draft, data, args.overwrite)
+                save_docx(draft, apply_ad_dates(data), args.overwrite)
                 if cli:
                     print(f'Draft saved at {draft}', flush=True)
                 verification = 'failed'
                 progress('verifying')
-                plan = verification_plan(source, data) if verification_plan is not None else None
+                context = review_context() if review_context is not None else ''
+                plan = verification_plan(source, data) if not context and verification_plan is not None else None
                 if plan is None:
+                    task = 'Review /mnt/data/draft.docx against the attached original. Save /mnt/data/final.docx.'
+                    if context:
+                        task += '\n\n' + context
                     data = generate(
                         client, verification_model or model, file_id, container, prompt + '\n\n' + review,
-                        'Review /mnt/data/draft.docx against the attached original. '
-                        'Save /mnt/data/final.docx.', 'final.docx', usages, report_usage=report_usage,
+                        task, 'final.docx', usages, report_usage=report_usage,
                         operation='verification',
                     )
                     review_outcome = 'completed'
                 elif plan.regions:
                     data = generate(
-                        client, verification_model or model, file_id, container, plan.instructions,
+                        client, verification_model or model, file_id, container, plan.instructions + '\n\n' + calendar_rule,
                         'Review the attached regions against /mnt/data/draft.docx. '
                         'Save /mnt/data/final.docx.', 'final.docx', usages, report_usage=report_usage,
                         operation='verification_regions', regions=plan.regions,
@@ -267,7 +297,7 @@ def run(args, *, progress=None, system_prompt=None, verification_model=None, rep
                     review_outcome = 'targeted'
                 else:
                     review_outcome = 'field_checks'
-            save_docx(output, data, args.overwrite)
+            save_docx(output, apply_ad_dates(data), args.overwrite)
             saved = output
             if verify:
                 verification = review_outcome

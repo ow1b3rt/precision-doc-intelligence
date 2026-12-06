@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import type { DocumentRow } from "../app/client";
+import type { DocumentRow, ProfileFact } from "../app/client";
 
 function samplePdf() {
   const stream = "BT /F1 20 Tf 20 100 Td (Synthetic preview) Tj ET";
@@ -26,6 +26,9 @@ test("private navigation and document workspace", async ({ page, context }) => {
   const document = { id: "demo-document", title: "Sample certificate", document_type: "citizenship", pages: [["sample-upload", 1]], grouping_status: "REVIEW_REQUIRED", revision: 1 };
   let people: (typeof person)[] = [];
   let documents: (typeof document)[] = [];
+  let reviewStatus = "UNREVIEWED";
+  let layoutApplied = false;
+  let fact: ProfileFact | undefined;
   await page.route("**/api/v1/**", async route => {
     const url = new URL(route.request().url());
     const path = url.pathname.replace("/api/v1", "");
@@ -49,10 +52,27 @@ test("private navigation and document workspace", async ({ page, context }) => {
     if (path.endsWith("/documents")) return reply(documents);
     if (path.includes("/pages/")) return route.fulfill({ status: 404 });
     if (path.endsWith("/group")) { documents = [{ ...document, grouping_status: "CONFIRMED" }]; return reply({ documents: [document.id] }); }
-    if (path.endsWith("/translate")) return reply({ id: "translate" });
-    if (path.endsWith("/translations")) return reply([{ id: "v1", version: 1, source_revision: 1, review_status: "UNREVIEWED", review_notes: "", has_preview: true, verification_method: "targeted" }]);
+    if (path.endsWith("/translate")) {
+      expect(route.request().postDataJSON().layout_template_id).toBeUndefined();
+      layoutApplied ||= reviewStatus === "APPROVED";
+      fact ??= { id: "fact", key: "citizenship_number", label: "Citizenship number", value: "000712", extracted_value: "000712",
+        review_status: "PROPOSED", conflict: false, source: { document_id: document.id, title: document.title, revision: 1,
+          upload_id: "sample-upload", page: 1, current_revision: 1 } };
+      return reply({ id: "translate" });
+    }
+    if (path.endsWith("/translations")) return reply([{ id: "v1", version: 1, source_revision: 1, review_status: reviewStatus,
+      review_notes: "", has_preview: true, verification_method: "targeted", profile_conflicts: 1, layout_version: 1,
+      layout_status: layoutApplied ? "APPLIED" : null,
+      layout_candidate_status: layoutApplied ? null : reviewStatus === "APPROVED" ? "APPROVED" : "CANDIDATE" }]);
+    if (path.endsWith("/profile/extractions")) {
+      throw new Error("The browser should use facts from the translation job.");
+    }
+    if (path.endsWith("/profile")) return reply({ sections: [{ id: "identity", title: "Identity", facts: fact ? [fact] : [],
+      confirmed: fact?.review_status === "CONFIRMED" ? [{ label: fact.label, value: fact.value, conflict: false, evidence_count: 1 }] : [],
+    }], extractions: fact ? [{ document_id: document.id, revision: 1, job_id: "translate", status: "SUCCEEDED" }] : [] });
+    if (path.includes("/profile/facts/") && fact) { fact = { ...fact, ...route.request().postDataJSON(), review_status: "CONFIRMED" }; return reply(fact); }
     if (path.endsWith("/preview") || path.endsWith("/source")) return route.fulfill({ body: samplePdf(), contentType: "application/pdf" });
-    if (path.endsWith("/review")) return reply({ id: "v1", review_status: "APPROVED" });
+    if (path.endsWith("/review")) { reviewStatus = "APPROVED"; return reply({ id: "v1", review_status: reviewStatus }); }
     if (path.endsWith("/download")) return route.fulfill({ body: "Mock artifact", headers: { "Content-Disposition": `attachment; filename=${path.includes("/jobs/") ? "translations.zip" : "sample.docx"}` } });
     if (path.endsWith("/export")) return reply({ id: "archive" });
     if (path === "/jobs") return reply([{ id: "archive", person_id: person.id, job_type: "export", status: "SUCCEEDED", current_stage: "completed", attempt_count: 1, created_at: person.created_at }]);
@@ -91,6 +111,8 @@ test("private navigation and document workspace", async ({ page, context }) => {
   await expect(page.getByText("Translation queued.")).toBeVisible();
   await page.getByRole("link", { name: "Preview and review" }).click();
   await expect(page.getByRole("heading", { name: "Document review" })).toBeVisible();
+  await expect(page.getByText("Layout v1 saved for review")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Review profile evidence" })).toHaveAttribute("href", `/people/${person.id}/knowledge-base`);
   await expect(page.getByText("Targeted numeric verification")).toBeVisible();
   await expect(page.locator("canvas").first()).toHaveAttribute("width", "250");
   await expect(page.locator("canvas").last()).toHaveAttribute("width", "250");
@@ -103,9 +125,27 @@ test("private navigation and document workspace", async ({ page, context }) => {
   await page.getByLabel("Review status", { exact: true }).selectOption("APPROVED");
   await page.getByRole("button", { name: "Save review" }).click();
   await expect(page.getByText("Review saved.")).toBeVisible();
+  await expect(page.getByText("Layout v1 ready for reuse")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Save layout template" })).toHaveCount(0);
   const download = page.waitForEvent("download");
   await page.getByRole("link", { name: "Download DOCX" }).click();
   expect((await download).suggestedFilename()).toBe("sample.docx");
+  await page.getByRole("link", { name: "Workspace", exact: false }).click();
+  await page.getByRole("button", { name: "Knowledge base" }).click();
+  await expect(page.getByRole("button", { name: /extract facts/i })).toHaveCount(0);
+  await expect(page.getByRole("cell", { name: "000712", exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Sample certificate, source page 1" })).toHaveAttribute("href", "/api/v1/uploads/sample-upload/pages/1");
+  await page.getByText("Review fact", { exact: true }).click();
+  await page.getByLabel("Citizenship number").fill("000713");
+  await page.getByRole("button", { name: "Confirm fact" }).click();
+  await expect(page.getByText("Profile fact saved.")).toBeVisible();
+  await expect(page.getByText("Extracted value 000712")).toBeVisible();
+  await page.getByRole("button", { name: "Documents", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Use template" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Translate again / queue" }).click();
+  await expect(page.getByText("Translation queued.")).toBeVisible();
+  await page.getByRole("link", { name: "Preview and review" }).click();
+  await expect(page.getByText("Template v1 applied")).toBeVisible();
   await page.getByRole("link", { name: "Workspace", exact: false }).click();
   await page.getByRole("button", { name: "Export all" }).click();
   await expect(page.getByText("ZIP export queued.", { exact: false })).toBeVisible();

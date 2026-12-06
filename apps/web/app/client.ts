@@ -44,4 +44,10 @@ export type DocumentRow = { id: string; title: string; document_type: string; gr
 export type Original = { id: string; original_filename: string; page_count: number };
 export type Job = { id: string; person_id: string; document_id?: string; job_type: string; current_stage: string; status: string; attempt_count: number; created_at: string };
 export type Notice = { id: string; job_id: string; title: string; read_at?: string; created_at: string };
-export type Version = { id: string; version: number; source_revision: number; review_status: string; review_notes: string; has_preview: boolean; verification_method?: "full" | "targeted" | "field_checks" | null };
+export type Version = { id: string; version: number; source_revision: number; review_status: string; review_notes: string; has_preview: boolean; verification_method?: "full" | "targeted" | "field_checks" | null; layout_template_id?: string | null; layout_status?: "APPLIED" | "NEEDS_REVIEW" | null; layout_candidate_status?: "CANDIDATE" | "APPROVED" | null; layout_version?: number | null; profile_status?: "EXTRACTED" | "FALLBACK_QUEUED" | "UNAVAILABLE" | null; profile_conflicts?: number | null };
+export type ProfileFact = { id: string; key: string; label: string; value: string; extracted_value: string;
+  review_status: "PROPOSED" | "CONFIRMED" | "DISMISSED"; conflict: boolean;
+  source: { document_id: string; title: string; revision: number; upload_id: string; page: number; current_revision: number } };
+export type Profile = { sections: { id: string; title: string; facts: ProfileFact[];
+  confirmed: { label: string; value: string; conflict: boolean; evidence_count: number }[] }[];
+  extractions: { document_id: string; revision: number; job_id: string; status: string }[] };

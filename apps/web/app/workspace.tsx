@@ -8,7 +8,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
-import { API, displayDate, request, upload, type DocumentRow, type Job, type Notice, type Original, type Person, type SourcePage, type Version } from "./client";
+import { API, displayDate, request, upload, type DocumentRow, type Job, type Notice, type Original, type Person, type Profile, type ProfileFact, type SourcePage, type Version } from "./client";
 import { Pdf } from "./pdf";
 import { Button } from "./ui";
 
@@ -301,7 +301,7 @@ function Queue({ person }: { person?: string }) {
       <option value="">All states</option>{["QUEUED", "RUNNING", "RETRY_SCHEDULED", "SUCCEEDED", "FAILED", "CANCEL_REQUESTED", "CANCELLED"].map(value => <option key={value} value={value}>{label(value)}</option>)}
     </select></label>
     <label>Job type<select value={kind} onChange={event => setKind(event.target.value)}>
-      <option value="">All types</option>{["segmentation", "translation", "preview", "export"].map(value => <option key={value}>{value}</option>)}
+      <option value="">All types</option>{["segmentation", "translation", "profile", "preview", "export"].map(value => <option key={value}>{value}</option>)}
     </select></label><label>Date<input type="date" value={_date} onChange={event => setDate(event.target.value)} /></label>
   </div>{action.status}
     <State query={query} empty={!rows?.length}><div className="panel table-wrap">
@@ -332,6 +332,9 @@ function ReviewScreen({ person, id }: { person: string; id: string }) {
         <label>Translation version<select value={version.id} onChange={event => setSelected(event.target.value)}>
           {versions.data?.map(row => <option key={row.id} value={row.id}>Version {row.version} · source revision {row.source_revision}</option>)}
         </select></label>{version.verification_method && <span>{verificationMethods[version.verification_method]}</span>}
+        {version.layout_status && <span className="pill">{version.layout_status === "APPLIED" ? `Template v${version.layout_version} applied` : "Template layout needs review"}</span>}
+        {version.layout_candidate_status && <span className="pill">Layout v{version.layout_version} {version.layout_candidate_status === "APPROVED" ? "ready for reuse" : "saved for review"}</span>}
+        {!!version.profile_conflicts && <Link href={`/people/${person}/knowledge-base`}>Review profile evidence</Link>}
         <Button asChild><a href={`${API}/translations/${version.id}/download`}>Download DOCX</a></Button>
       </div>}
       <div className="row mobile-tabs"><Button aria-pressed={panel === "original"} onClick={() => setPanel("original")}>Original</Button>
@@ -367,11 +370,76 @@ function ReviewScreen({ person, id }: { person: string; id: string }) {
   </div>;
 }
 
-function PersonWorkspace({ id }: { id: string }) {
+function ProfileFactRow({ fact, review, disabled }: {
+  fact: ProfileFact; review: (status: string, value?: string) => void; disabled: boolean;
+}) {
+  return <tr>
+    <th scope="row">{fact.label}</th>
+    <td>{fact.value}
+      {fact.extracted_value !== fact.value && <small className="muted">Extracted value {fact.extracted_value}</small>}
+    </td>
+    <td><a href={`${API}/uploads/${fact.source.upload_id}/pages/${fact.source.page}`} target="_blank" rel="noreferrer">
+      {fact.source.title}, source page {fact.source.page}</a>
+      {fact.source.revision !== fact.source.current_revision && <span className="muted">Earlier grouping</span>}
+    </td>
+    <td><span className="pill">{label(fact.review_status)}</span>
+      {fact.conflict && <small>Conflicting evidence</small>}</td>
+    <td>{!disabled && <details>
+      <summary>Review fact</summary>
+      <form className="stack" onSubmit={event => {
+        event.preventDefault();
+        review("CONFIRMED", String(new FormData(event.currentTarget).get("value")));
+      }}>
+        <label>{fact.label}<input name="value" defaultValue={fact.value} maxLength={1000} required /></label>
+        <div className="row">
+          <Button>{fact.review_status === "CONFIRMED" ? "Save confirmed fact" : "Confirm fact"}</Button>
+          {fact.review_status !== "DISMISSED" && <Button type="button" onClick={() => review("DISMISSED")}>Dismiss fact</Button>}
+        </div>
+      </form>
+    </details>}</td>
+  </tr>;
+}
+
+function KnowledgeBase({ person, documents }: { person: Person; documents: DocumentRow[] }) {
+  const endpoint = `/people/${person.id}/profile`;
+  const profile = useData<Profile>(endpoint, 5000);
+  const action = useAction();
+  const confirmed = documents.filter(row => row.grouping_status === "CONFIRMED" && !row.archived_at).map(row => ({ row,
+    status: profile.data?.extractions.find(item => item.document_id === row.id && item.revision === row.revision)?.status,
+  }));
+  const sourceStatus = (status?: string) => {
+    if (status === "SUCCEEDED") return "Profile checked";
+    if (status === "FAILED") return "Profile extraction failed";
+    if (status === "UNAVAILABLE") return "No profile data for this translation";
+    if (status === "CANCELLED") return "Profile extraction cancelled";
+    return status ? label(status) : "Translate to populate profile";
+  };
+  return <State query={profile}><div className="stack">
+    <div className="panel stack">
+      <h2>Source documents</h2>
+      <p className="muted">Facts appear here automatically as documents are translated.</p>
+      {confirmed.map(({ row, status }) => <div key={row.id} className="row between"><span>{row.title}</span>
+        <span className="pill">{sourceStatus(status)}</span>
+      </div>)}
+    </div>
+    {action.status}
+    {profile.data?.sections.map(section => <section key={section.id} className="panel stack">
+      <h2>{section.title}</h2>
+      {section.facts.length ? <div className="table-wrap"><table><thead><tr>
+        <th>Field</th><th>Value</th><th>Source</th><th>Status</th><th>Actions</th>
+      </tr></thead><tbody>{section.facts.map(fact => <ProfileFactRow key={`${fact.id}:${fact.value}:${fact.review_status}`}
+        fact={fact} disabled={action.busy || !!person.archived_at} review={(status, value) => void action.run(() =>
+          request(`${endpoint}/facts/${fact.id}/review`, "POST", { status, value }), "Profile fact saved.")} />)}</tbody></table></div>
+        : <p className="muted">No facts recorded.</p>}
+    </section>)}
+  </div></State>;
+}
+
+function PersonWorkspace({ id, initialTab = "Documents" }: { id: string; initialTab?: string }) {
   const person = useData<Person>(`/people/${id}`);
   const documents = useData<DocumentRow[]>(`/people/${id}/documents`, 5000);
   const originals = useData<Original[]>(`/people/${id}/uploads`, 5000);
-  const [tab, setTab] = useState("Documents");
+  const [tab, setTab] = useState(initialTab);
   const [modal, setModal] = useState("");
   const settings = useData<{ verification_default: boolean }>("/settings");
   const [verificationOverride, setVerify] = useState<boolean>();
@@ -398,7 +466,7 @@ function PersonWorkspace({ id }: { id: string }) {
       {[person.data.reference_code, `Created ${displayDate(person.data.created_at)}`].filter(Boolean).join(" · ")}</p></div>
       <div className="row"><Button onClick={() => setModal("edit")}>Edit person</Button><Button variant="primary" disabled={!!person.data.archived_at}
         onClick={() => setModal("upload")}><UploadCloud size={18} /> Upload files</Button></div></div>
-    <div className="row tabs" aria-label="Workspace sections">{["Documents", "Original uploads", "Translation history", "Activity"].map(name =>
+    <div className="row tabs" aria-label="Workspace sections">{["Documents", "Knowledge base", "Original uploads", "Translation history", "Activity"].map(name =>
       <Button key={name} variant="ghost" aria-pressed={name === tab} onClick={() => setTab(name)}>{name}</Button>)}</div>
     {action.status}{inspection.length === 0 && groupingAction.status}
     {tab === "Documents" && <>
@@ -434,6 +502,7 @@ function PersonWorkspace({ id }: { id: string }) {
           </div></td>
         </tr>)}</tbody>
       </table></div></State></>}
+    {tab === "Knowledge base" && <State query={documents}><KnowledgeBase person={person.data} documents={documents.data ?? []} /></State>}
     {tab === "Original uploads" && <State query={originals} empty={!originals.data?.length}><div className="panel stack">
       {originals.data?.map(row => <div className="row between" key={row.id}><span>{row.original_filename} · {row.page_count} pages</span>
         <div className="row"><a href={`${API}/uploads/${row.id}/pages/1`} target="_blank" rel="noreferrer">Preview first page</a>
@@ -559,7 +628,7 @@ function PrivateWorkspace({ route }: { route: string[] }) {
   </aside><main className="content">
     {current === "" && <People dashboard />}
     {current === "people" && (route[1] ? route[2] === "review" && route[3] ? <ReviewScreen person={route[1]} id={route[3]} />
-      : <PersonWorkspace key={route[1]} id={route[1]} /> : <People dashboard={false} />)}
+      : <PersonWorkspace key={`${route[1]}:${route[2] ?? ""}`} id={route[1]} initialTab={route[2] === "knowledge-base" ? "Knowledge base" : "Documents"} /> : <People dashboard={false} />)}
     {current === "queue" && <div className="stack"><h1>Processing queue</h1><Queue /></div>}
     {current === "notifications" && <div className="stack"><h1>Notifications</h1><Notices /></div>}
     {["usage", "audit"].includes(current) && <div className="stack"><h1>{current === "usage" ? "Usage" : "Audit log"}</h1><Records audit={current === "audit"} /></div>}

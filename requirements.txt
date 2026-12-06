@@ -3,3 +3,4 @@ python-dotenv==1.2.4
 python-docx==1.2.0
 Pillow==13.0.0
 pypdf==6.21.4
+nepali-datetime==1.0.8.5

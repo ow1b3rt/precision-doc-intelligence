@@ -9,6 +9,7 @@ import unicodedata
 from docx import Document
 import pymupdf
 
+from date_rules import original_date
 from .storage import pdf_lock, validate_word
 
 
@@ -27,7 +28,7 @@ ALTERNATIVES = "|".join(map(re.escape, sorted(TYPES, key=len, reverse=True)))
 LABEL = re.compile(rf"^({ALTERNATIVES})\.?\s*[:ः#]?\s*$")
 FIELD = re.compile(rf"^({ALTERNATIVES})\.?(?:\s*[:ः#]\s*|\s+)(.+)$")
 NUMBER = re.compile(r"[0-9]+(?:[-./][0-9]+)*")
-DATE = re.compile(r"[0-9]+[-./][0-9]+[-./][0-9]+(?:\s*b\.?\s*s\.?)?")
+DATE = re.compile(r"[0-9]+[-./–][0-9]+[-./–][0-9]+(?:\s*a\.?\s*d\.?)?")
 AMOUNT = re.compile(r"(?:npr\s*|rs\.?\s*|रु\.?\s*)?([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)")
 
 
@@ -51,8 +52,9 @@ def field(text):
     label, value = match.groups()
     kind = TYPES[label]
     if "date" in kind:
-        if DATE.fullmatch(value):
-            return kind, re.split(r"\s*b", value, maxsplit=1)[0]
+        original = original_date(value)
+        if DATE.fullmatch(original):
+            return kind, re.split(r"\s+a", original, maxsplit=1)[0]
     elif kind == "total amount":
         amount = AMOUNT.fullmatch(value)
         if amount:
