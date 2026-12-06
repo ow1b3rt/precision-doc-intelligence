@@ -5,10 +5,11 @@ function samplePdf() {
   const stream = "BT /F1 20 Tf 20 100 Td (Synthetic preview) Tj ET";
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 250 150] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
     "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 250 150] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
   ];
   let data = "%PDF-1.4\n";
   const offsets = objects.map((object, index) => {
@@ -17,7 +18,8 @@ function samplePdf() {
     return offset;
   });
   const xref = data.length;
-  data += `xref\n0 6\n0000000000 65535 f \n${offsets.map(offset => String(offset).padStart(10, "0") + " 00000 n \n").join("")}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  const size = objects.length + 1;
+  data += `xref\n0 ${size}\n0000000000 65535 f \n${offsets.map(offset => String(offset).padStart(10, "0") + " 00000 n \n").join("")}trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
   return Buffer.from(data);
 }
 
@@ -28,6 +30,7 @@ test("private navigation and document workspace", async ({ page, context }) => {
   let documents: (typeof document)[] = [];
   let reviewStatus = "UNREVIEWED";
   let layoutApplied = false;
+  let previewRequests = 0;
   let fact: ProfileFact | undefined;
   await page.route("**/api/v1/**", async route => {
     const url = new URL(route.request().url());
@@ -71,7 +74,10 @@ test("private navigation and document workspace", async ({ page, context }) => {
       confirmed: fact?.review_status === "CONFIRMED" ? [{ label: fact.label, value: fact.value, conflict: false, evidence_count: 1 }] : [],
     }], extractions: fact ? [{ document_id: document.id, revision: 1, job_id: "translate", status: "SUCCEEDED" }] : [] });
     if (path.includes("/profile/facts/") && fact) { fact = { ...fact, ...route.request().postDataJSON(), review_status: "CONFIRMED" }; return reply(fact); }
-    if (path.endsWith("/preview") || path.endsWith("/source")) return route.fulfill({ body: samplePdf(), contentType: "application/pdf" });
+    if (path.endsWith("/preview") || path.endsWith("/source")) {
+      previewRequests += 1;
+      return route.fulfill({ body: samplePdf(), contentType: "application/pdf" });
+    }
     if (path.endsWith("/review")) { reviewStatus = "APPROVED"; return reply({ id: "v1", review_status: reviewStatus }); }
     if (path.endsWith("/download")) return route.fulfill({ body: "Mock artifact", headers: { "Content-Disposition": `attachment; filename=${path.includes("/jobs/") ? "translations.zip" : "sample.docx"}` } });
     if (path.endsWith("/export")) return reply({ id: "archive" });
@@ -114,14 +120,42 @@ test("private navigation and document workspace", async ({ page, context }) => {
   await expect(page.getByText("Layout v1 saved for review")).toBeVisible();
   await expect(page.getByRole("link", { name: "Review profile evidence" })).toHaveAttribute("href", `/people/${person.id}/knowledge-base`);
   await expect(page.getByText("Targeted numeric verification")).toBeVisible();
-  await expect(page.locator("canvas").first()).toHaveAttribute("width", "250");
-  await expect(page.locator("canvas").last()).toHaveAttribute("width", "250");
+  const originalPreview = page.getByRole("region", { name: "Original document" });
+  const translatedPreview = page.getByRole("region", { name: "Translated document" });
+  await expect(originalPreview.getByRole("img")).toBeVisible();
+  await expect(translatedPreview.getByRole("img")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Compare" })).toHaveAttribute("aria-pressed", "true");
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.locator(".review-original")).toBeVisible();
   await expect(page.locator(".review-translation")).toBeHidden();
-  await page.getByRole("button", { name: "Translation", exact: true }).click();
-  await expect(page.locator(".review-translation")).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.document.documentElement.scrollWidth)).toBe(390);
+  await page.getByRole("button", { name: "Full-width translation" }).click();
+  await expect(translatedPreview.getByRole("img")).toBeVisible();
+  await expect(originalPreview).toBeHidden();
   await page.setViewportSize({ width: 1280, height: 720 });
+  await page.getByRole("button", { name: "Compare" }).click();
+  await expect(originalPreview.getByRole("img")).toBeVisible();
+  const splitWidth = await translatedPreview.evaluate(element => element.clientWidth);
+  await page.getByRole("button", { name: "Full-width translation" }).click();
+  await expect(originalPreview).toBeHidden();
+  await expect.poll(() => translatedPreview.evaluate(element => element.clientWidth)).toBeGreaterThan(splitWidth * 1.7);
+  await expect(translatedPreview.getByLabel("Zoom")).toHaveValue("page");
+  await translatedPreview.getByLabel("Zoom").selectOption("100");
+  await expect(translatedPreview.getByRole("img")).toHaveAttribute("width", "250");
+  await translatedPreview.getByRole("button", { name: "Next page" }).click();
+  await expect(translatedPreview.getByText("Page 2 of 2")).toBeVisible();
+  await expect(translatedPreview.getByRole("img", { name: "Translated document, page 2" })).toBeVisible();
+  await expect(translatedPreview.getByRole("button", { name: "Next page" })).toBeDisabled();
+  const openPdf = translatedPreview.getByRole("link", { name: "Open translated document PDF in new tab" });
+  await expect(openPdf).toHaveAttribute("href", "/api/v1/translations/v1/preview");
+  await expect(openPdf).toHaveAttribute("target", "_blank");
+  await page.getByRole("button", { name: "Full-width original" }).click();
+  await expect(translatedPreview).toBeHidden();
+  await expect(originalPreview.getByRole("img")).toBeVisible();
+  await page.getByRole("button", { name: "Compare" }).click();
+  await expect(originalPreview.getByText("Page 1 of 2")).toBeVisible();
+  await expect(translatedPreview.getByText("Page 2 of 2")).toBeVisible();
+  expect(previewRequests).toBe(2);
   await page.getByLabel("Review status", { exact: true }).selectOption("APPROVED");
   await page.getByRole("button", { name: "Save review" }).click();
   await expect(page.getByText("Review saved.")).toBeVisible();

@@ -6,6 +6,8 @@ For a Linux server, edit `.env` and run `bash setup.sh`. The script sets up Comp
 
 The private web application provides person workspaces, original uploads, grouping review, background translation, Word versions, previews and ZIP exports. Preserve the existing `.env` and add a random alphanumeric `POSTGRES_PASSWORD`. Set `OPENAI_API_KEY` for live translation and automatic document identification.
 
+In Document review, use **Compare** to view the source and translation together, or select a full-width view for either document. **Open PDF** opens all pages in a separate browser tab.
+
 ```powershell
 docker compose up -d --build
 docker compose exec api alembic current

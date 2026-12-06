@@ -2,10 +2,10 @@
 
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { Bell, ClipboardList, FileStack, FolderOpen, LayoutDashboard, LogOut, Plus, Settings as SettingsIcon, UploadCloud, UserRound, X } from "lucide-react";
+import { Bell, ClipboardList, Columns2, FileStack, FolderOpen, LayoutDashboard, LogOut, Maximize, Plus, Settings as SettingsIcon, UploadCloud, UserRound, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 import { API, displayDate, request, upload, type DocumentRow, type Job, type Notice, type Original, type Person, type Profile, type ProfileFact, type SourcePage, type Version } from "./client";
@@ -319,14 +319,24 @@ function Queue({ person }: { person?: string }) {
   </div>;
 }
 
+const compactReview = "(max-width: 900px)";
+
+function subscribeToReviewWidth(change: () => void) {
+  const media = window.matchMedia(compactReview);
+  media.addEventListener("change", change);
+  return () => media.removeEventListener("change", change);
+}
+
 function ReviewScreen({ person, id }: { person: string; id: string }) {
   const versions = useData<Version[]>(`/documents/${id}/translations`, 5000);
   const [selected, setSelected] = useState("");
-  const [panel, setPanel] = useState("original");
+  const [view, setView] = useState<"compare" | "original" | "translation">();
+  const compact = useSyncExternalStore(subscribeToReviewWidth, () => window.matchMedia(compactReview).matches, () => false);
+  const activeView = view ?? (compact ? "original" : "compare");
   const version = versions.data?.find(row => row.id === selected) ?? versions.data?.[0];
   const action = useAction();
-  return <div className="stack">
-    <Link href={`/people/${person}`}>← Workspace</Link><h1>Document review</h1>
+  return <div className="stack document-review">
+    <header className="stack"><Link href={`/people/${person}`}>← Workspace</Link><h1>Document review</h1></header>
     <State query={versions}>
       {version && <div className="panel row between">
         <label>Translation version<select value={version.id} onChange={event => setSelected(event.target.value)}>
@@ -337,16 +347,21 @@ function ReviewScreen({ person, id }: { person: string; id: string }) {
         {!!version.profile_conflicts && <Link href={`/people/${person}/knowledge-base`}>Review profile evidence</Link>}
         <Button asChild><a href={`${API}/translations/${version.id}/download`}>Download DOCX</a></Button>
       </div>}
-      <div className="row mobile-tabs"><Button aria-pressed={panel === "original"} onClick={() => setPanel("original")}>Original</Button>
-        <Button aria-pressed={panel === "translation"} onClick={() => setPanel("translation")}>Translation</Button></div>
-      <div className="split">
-        <div className="panel stack review-original" data-mobile-selected={panel === "original"}><h2>Original</h2>
+      <div className="row review-views" role="group" aria-label="Preview layout">
+        <Button aria-pressed={activeView === "compare"} onClick={() => setView("compare")}><Columns2 size={17} aria-hidden="true" /> Compare</Button>
+        <Button aria-pressed={activeView === "original"} onClick={() => setView("original")}><Maximize size={16} aria-hidden="true" /> Full-width original</Button>
+        <Button aria-pressed={activeView === "translation"} onClick={() => setView("translation")}><Maximize size={16} aria-hidden="true" /> Full-width translation</Button>
+      </div>
+      <div className="review-previews" data-view={activeView}>
+        <div className="panel review-pane review-original" hidden={activeView === "translation"}><h2>Original</h2>
           <Pdf key={version?.id ?? id} url={version ? `${API}/translations/${version.id}/source` : `${API}/documents/${id}/preview`} label="Original document" /></div>
-        <div className="panel stack review-translation" data-mobile-selected={panel === "translation"}><h2>Translation</h2>
+        <div className="panel review-pane review-translation" hidden={activeView === "original"}><h2>Translation</h2>
           {version?.has_preview ? <Pdf key={version.id} url={`${API}/translations/${version.id}/preview`} label="Translated document" />
-            : <p className="muted">{version ? "The preview is unavailable. The DOCX is ready to download." : "A translation will appear here after processing."}</p>}
-          {version && !version.has_preview && <div><Button disabled={action.busy} onClick={() => void action.run(() =>
-            request(`/translations/${version.id}/preview`, "POST"), "Preview queued.")}>Retry preview</Button></div>}
+            : <div className="preview-empty stack">
+              <p className="muted">{version ? "The PDF preview is unavailable. You can still download the DOCX." : "A translation will appear here after processing."}</p>
+              {version && <div><Button disabled={action.busy} onClick={() => void action.run(() =>
+                request(`/translations/${version.id}/preview`, "POST"), "Preview queued.")}>Retry preview</Button></div>}
+            </div>}
         </div>
       </div>
       {action.status}
