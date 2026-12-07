@@ -259,6 +259,27 @@ class PipelineTests(unittest.TestCase):
         ])
         self.assertTrue(all('Calendar rule for all dates' in payload['instructions'] for payload in self.payloads))
 
+    def test_personal_names_are_highlighted_in_both_deliverables(self):
+        document = Document()
+        document.add_paragraph().add_run("Father’s name: Synthetic Example").bold = True
+        table = document.add_table(1, 2)
+        table.cell(0, 0).text = "Full name"
+        table.cell(0, 1).text = "Another Example"
+        buffer = io.BytesIO()
+        document.save(buffer)
+        self.docx = buffer.getvalue()
+        main.run(self.args)
+
+        for path in (self.draft, self.output):
+            saved = Document(path)
+            label, name = saved.paragraphs[0].runs
+            self.assertIsNone(label.font.highlight_color)
+            self.assertEqual(name.text, "Synthetic Example")
+            self.assertEqual(name.font.highlight_color, WD_COLOR_INDEX.YELLOW)
+            self.assertTrue(name.bold)
+            self.assertEqual(saved.tables[0].cell(0, 1).paragraphs[0].runs[0].font.highlight_color,
+                             WD_COLOR_INDEX.YELLOW)
+
     def test_targeted_verification_uses_crops_without_reattaching_source(self):
         self.review_regions = [{'type': 'input_text', 'text': 'Source page 1'},
                                {'type': 'input_image', 'detail': 'high', 'image_url': 'data:image/jpeg;base64,eA=='}]

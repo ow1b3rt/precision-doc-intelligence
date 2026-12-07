@@ -11,6 +11,7 @@ import pymupdf
 
 from date_rules import original_date
 from .storage import pdf_lock, validate_word
+from .word_text import body_paragraphs, text_runs, word_text, yellow_highlight
 
 
 PROMPT = Path(__file__).resolve().parents[3] / "prompts/verify_regions.md"
@@ -68,23 +69,20 @@ def observed_fields(data):
     document = Document(BytesIO(data))
     body = document.element.body
 
-    def text(node):
-        return "".join(item.text or "" for item in node.xpath(".//w:r/w:t"))
-
     def checked(node):
-        return not node.xpath('.//w:highlight[@w:val="yellow"]')
+        return not any(yellow_highlight(run) for run in text_runs(node))
 
     counts = Counter()
-    for paragraph in body.xpath(".//w:p"):
-        value = field(text(paragraph))
+    for paragraph in body_paragraphs(body):
+        value = field(word_text(paragraph))
         if value and checked(paragraph):
             counts[value] += 1
     for row in body.xpath(".//w:tr"):
         cells = row.xpath("./w:tc")
         for label, value in zip(cells, cells[1:]):
-            label_text = text(label)
+            label_text = word_text(label)
             if LABEL.fullmatch(normalized(label_text)) and checked(label) and checked(value):
-                combined = field(f"{label_text} {text(value)}")
+                combined = field(f"{label_text} {word_text(value)}")
                 if combined:
                     counts[combined] += 1
     return counts

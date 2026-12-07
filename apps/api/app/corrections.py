@@ -9,6 +9,7 @@ from date_rules import calendar_day, with_ad_dates
 from .db import Document as SourceDocument, Job, ProfileFact, Translation
 from .profiles import comparison_value, normalize, profile_query
 from .storage import path_for, validate_word
+from .word_text import body_paragraphs, text_runs, word_text, yellow_highlight
 
 
 LABELS = {
@@ -39,24 +40,21 @@ def printed_fields(data):
     body = Document(BytesIO(data)).element.body
     fields = defaultdict(list)
 
-    def text(node):
-        return "".join(item.text or "" for item in node.xpath(".//w:r/w:t"))
-
     def record(label, value, *nodes):
         key = KEYS.get(normalize(label).rstrip(".:ः# "))
         if key is not None:
-            uncertain = any(node.xpath('.//w:highlight[@w:val="yellow"]') for node in nodes)
+            uncertain = any(yellow_highlight(run) for node in nodes for run in text_runs(node))
             fields[key].append(None if uncertain else field_value(key, value))
 
-    for paragraph in body.xpath(".//w:p"):
-        pieces = re.split(r"[:ः]", text(paragraph), maxsplit=1)
+    for paragraph in body_paragraphs(body):
+        pieces = re.split(r"[:ः]", word_text(paragraph), maxsplit=1)
         if len(pieces) == 2 and pieces[1].strip():
             record(*pieces, paragraph)
     for row in body.xpath(".//w:tr"):
         cells = row.xpath("./w:tc")
         for label, value in zip(cells, cells[1:]):
             if len(label.xpath("./w:p")) == 1 and len(value.xpath("./w:p")) == 1:
-                record(text(label), text(value), label, value)
+                record(word_text(label), word_text(value), label, value)
     return fields
 
 

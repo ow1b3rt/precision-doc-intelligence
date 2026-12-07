@@ -8,10 +8,12 @@ from uuid import uuid4
 
 from docx import Document
 from docx.enum.text import WD_COLOR_INDEX
+from docx.oxml import parse_xml
 from PIL import Image
 import pymupdf
 
 from apps.api.app import quality, storage
+from apps.api.app.corrections import printed_fields
 from apps.api.app.segmentation import Boundary, Group, Segments, segment
 from scripts.compare_translations import evaluate, score
 
@@ -119,6 +121,31 @@ class TranslationQualityTests(unittest.TestCase):
         self.assertEqual(quality.verification_regions(source, draft).regions, [])
         self.assertEqual(quality.field("नागरिकता नं: ०००७१२"), ("citizenship number", "000712"))
         self.assertEqual(quality.field("जन्म मिति: २०८०/०२/०७"), ("date of birth", "2080/02/07"))
+
+    def test_positioned_fields_are_checked_once_and_keep_their_own_highlighting(self):
+        document = Document()
+        anchor = document.add_paragraph("Certificate No: 004201").add_run()
+        box_content = """
+            <w:txbxContent>
+                <w:p><w:r><w:t>Citizenship No: 000712</w:t></w:r></w:p>
+                <w:p><w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr>
+                    <w:t>Full Name: Synthetic Example</w:t></w:r></w:p>
+            </w:txbxContent>"""
+        anchor._r.append(parse_xml(f"""
+            <mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+                xmlns:v="urn:schemas-microsoft-com:vml">
+                <mc:Choice Requires="wps"><wps:txbx>{box_content}</wps:txbx></mc:Choice>
+                <mc:Fallback><w:pict><v:rect><v:textbox>{box_content}</v:textbox></v:rect></w:pict></mc:Fallback>
+            </mc:AlternateContent>"""))
+        buffer = BytesIO()
+        document.save(buffer)
+        data = buffer.getvalue()
+        source = self.source("Certificate No: 004201", "Citizenship No: 000712")
+        self.assertEqual(quality.verification_regions(source, data).regions, [])
+        self.assertEqual(printed_fields(data), {"citizenship_number": ["000712"], "full_name": [None]})
+        self.assertEqual(score(data, {"highlighted": ["Synthetic Example"]})["highlighted"], (1, 1))
 
     def test_missing_mismatched_or_highlighted_fields_send_crops_with_page_provenance(self):
         source = self.source("Citizenship No: 000712", "Issue Date: 2080/02/07", "Total Amount: NPR 12000.50")

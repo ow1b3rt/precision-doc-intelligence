@@ -152,7 +152,9 @@ def learn_approved_translation(db, person, document, translation):
 
 def layout_instructions(layout):
     return ("\n\nUse this reusable editable Word layout. Page dimensions and column widths are in twips. "
-            "Follow its body block order, table rows and merged cells where the source supports them. "
+            "Follow its body block order where the source supports it. Reuse table rows and merged cells "
+            "only for literal source tables. Use editable text boxes for positioned regions, even when "
+            "a saved layout uses table cells to position them. "
             "Do not omit, invent, duplicate, or relocate source content to force a fit. "
             "Expand rows as needed and preserve editable text and yellow uncertainty highlighting.\n" +
             json.dumps(layout, separators=(",", ":")))

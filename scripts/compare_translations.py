@@ -16,18 +16,18 @@ from openai import OpenAIError
 import main as engine
 from apps.api.app.quality import field, normalized, observed_fields, verification_regions
 from apps.api.app.storage import validate_word
+from apps.api.app.word_text import body_paragraphs, text_runs, word_text, yellow_highlight
 
 
 def score(data, case):
     validate_word(data)
-    paragraphs = Document(BytesIO(data)).element.body.xpath(".//w:p")
-    body = "\n".join(normalized("".join(node.text or "" for node in paragraph.xpath(".//w:r/w:t")))
-                     for paragraph in paragraphs)
+    paragraphs = list(body_paragraphs(Document(BytesIO(data)).element.body))
+    body = "\n".join(normalized(word_text(paragraph)) for paragraph in paragraphs)
     highlighted = []
     for paragraph in paragraphs:
         current = ""
-        for run in paragraph.xpath(".//w:r"):
-            if run.xpath('./w:rPr/w:highlight[@w:val="yellow"]'):
+        for run in text_runs(paragraph):
+            if yellow_highlight(run):
                 current += "".join(node.text or "" for node in run.xpath("./w:t"))
             else:
                 highlighted.append(normalized(current))

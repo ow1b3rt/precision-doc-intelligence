@@ -19,6 +19,7 @@ from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
 from date_rules import apply_ad_dates, calendar_instructions
+from name_review import require_name_review
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_MODEL = 'gpt-6.2-astra'
@@ -270,7 +271,7 @@ def run(args, *, progress=None, system_prompt=None, verification_model=None, rep
                 task, 'draft.docx', usages, report_usage=report_usage, extra_artifact=extra_artifact,
             )
             if verify:
-                save_docx(draft, apply_ad_dates(data), args.overwrite)
+                save_docx(draft, require_name_review(apply_ad_dates(data)), args.overwrite)
                 if cli:
                     print(f'Draft saved at {draft}', flush=True)
                 verification = 'failed'
@@ -297,7 +298,7 @@ def run(args, *, progress=None, system_prompt=None, verification_model=None, rep
                     review_outcome = 'targeted'
                 else:
                     review_outcome = 'field_checks'
-            save_docx(output, apply_ad_dates(data), args.overwrite)
+            save_docx(output, require_name_review(apply_ad_dates(data)), args.overwrite)
             saved = output
             if verify:
                 verification = review_outcome
