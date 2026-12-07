@@ -85,7 +85,7 @@ export function WordEditor({ documentId, version, close }: {
 }) {
   const editor = useRef<DocxEditorRef>(null);
   const surface = useRef<HTMLDivElement>(null);
-  const { document, fonts, error: loadError } = useDocxSource(`${API}/translations/${version}/download`, sourceOptions);
+  const { document, fonts, error: loadError } = useDocxSource(`${API}/translations/${version}/download?for_edit=true`, sourceOptions);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");

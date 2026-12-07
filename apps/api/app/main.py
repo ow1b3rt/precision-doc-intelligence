@@ -22,6 +22,7 @@ from date_rules import apply_ad_dates, with_ad_dates
 from .corrections import correction_matches
 from .db import (Audit, Document, Job, LayoutTemplate, Notification, Person, ProfileFact, Session, SourcePage,
                  Translation, Upload, Usage, User, now)
+from .editor_docx import editor_docx
 from .highlights import apply_highlights, highlight_list
 from .layouts import learn_approved_translation, template_from
 from .profiles import extraction_states, profile_query, profile_sections
@@ -669,10 +670,19 @@ def versions(document_id: UUID, user=auth_dep, db=db_dep):
 
 
 @api.get("/translations/{identifier}/download")
-def translated_docx(identifier: UUID, user=auth_dep, db=db_dep):
+def translated_docx(identifier: UUID, for_edit: bool = False, user=auth_dep, db=db_dep):
     row = translation_for(db, user, identifier)
-    return asset(row.docx_storage_key, f"translation-v{row.version}.docx",
-                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+    filename = f"translation-v{row.version}.docx"
+    mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    artifact = asset(row.docx_storage_key, filename, mime)
+    if for_edit:
+        try:
+            data = editor_docx(artifact.path)
+        except (ValueError, OSError):
+            raise HTTPException(422, "Word document could not be prepared for editing") from None
+        if data is not None:
+            return Response(data, media_type=mime, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+    return artifact
 
 
 @api.get("/translations/{identifier}/preview")

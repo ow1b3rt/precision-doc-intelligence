@@ -392,6 +392,7 @@ for (const sample of ["citizenship", "land", "legacy inline oval", "oval with cu
         return route.fulfill({ json: revised ? [{ ...version, id: "v2", version: 2 }, version] : [version] });
       }
       if (path.endsWith("/download")) {
+        expect(new URL(request.url()).searchParams.get("for_edit")).toBe("true");
         return route.fulfill({
           body: path.includes("/v2/") ? revised! : fixture,
           contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",

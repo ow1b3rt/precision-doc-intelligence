@@ -9,6 +9,7 @@ from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID, uuid4
+from zipfile import ZipFile
 
 os.environ.setdefault("DATABASE_URL", "sqlite://")
 
@@ -761,6 +762,54 @@ class WebTests(unittest.TestCase):
                         json={"status": "CONFIRMED", "value": "Newer Synthetic Reading"}).raise_for_status()
         self.assertEqual(self.alice.post(confirm).status_code, 409)
         self.assertEqual(self.alice.get(f"/api/v1/translations/{base['id']}/download").status_code, 200)
+
+    def test_full_edit_reads_positioned_and_inline_vml_textboxes(self):
+        _, source = self.confirmed_document(category="land")
+        word = Word()
+        paragraph = word.add_paragraph()
+        vml = "urn:schemas-microsoft-com:vml"
+        word_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        for shape, style, box_style, label in [
+            ("rect", "position:absolute;margin-left:1in;width:2in;height:1in;v-text-anchor:middle",
+             "mso-fit-shape-to-text:false;v-text-anchor:middle", "Synthetic parcel"),
+            ("oval", "width:60pt;height:28pt;v-text-anchor:middle",
+             "v-text-anchor:middle", "Synthetic seal"),
+            ("rect", "width:60pt;height:28pt;v-text-anchor:top",
+             "v-text-anchor:middle", "Synthetic note"),
+        ]:
+            paragraph.add_run()._r.append(parse_xml(
+                f'<w:pict xmlns:w="{word_ns}" xmlns:v="{vml}"><v:{shape} style="{style}">'
+                f'<v:textbox style="{box_style}" inset="0,0,0,0"><w:txbxContent><w:p><w:r>'
+                f'<w:rPr><w:highlight w:val="yellow"/></w:rPr><w:t>{label}</w:t>'
+                f'</w:r></w:p></w:txbxContent></v:textbox></v:{shape}></w:pict>'
+            ))
+        stream = io.BytesIO()
+        word.save(stream)
+        upload = self.alice.post(f"/api/v1/documents/{source['id']}/corrected-translation",
+                                 files={"file": ("synthetic.docx", stream.getvalue())})
+        self.assertEqual(upload.status_code, 201, upload.text)
+        download = f"/api/v1/translations/{upload.json()['id']}/download"
+        original = self.alice.get(download)
+        editable = self.alice.get(download, params={"for_edit": True})
+        self.assertEqual(original.status_code, 200)
+        self.assertEqual(editable.status_code, 200)
+        self.assertEqual(self.bob.get(download, params={"for_edit": True}).status_code, 404)
+        self.assertEqual(self.alice.get(download).content, original.content)
+        with ZipFile(io.BytesIO(original.content)) as archive:
+            before = parse_xml(archive.read("word/document.xml"))
+        with ZipFile(io.BytesIO(editable.content)) as archive:
+            after = parse_xml(archive.read("word/document.xml"))
+        boxes_before = list(before.iter(f"{{{vml}}}textbox"))
+        boxes_after = list(after.iter(f"{{{vml}}}textbox"))
+        self.assertEqual([box.get("style") for box in boxes_after],
+                         ["mso-fit-shape-to-text:false", None, "v-text-anchor:middle"])
+        namespaces = {"w": word_ns}
+        for original_box, editable_box in zip(boxes_before, boxes_after, strict=True):
+            self.assertEqual(editable_box.getparent().attrib, original_box.getparent().attrib)
+            self.assertEqual(editable_box.get("inset"), original_box.get("inset"))
+            self.assertEqual(editable_box.xpath(".//w:t/text()", namespaces=namespaces),
+                             original_box.xpath(".//w:t/text()", namespaces=namespaces))
+            self.assertEqual(editable_box.xpath(".//w:highlight/@w:val", namespaces=namespaces), ["yellow"])
 
     def test_highlight_preview_and_save_keep_other_highlights_and_compatibility_copy(self):
         _, source = self.confirmed_document()
