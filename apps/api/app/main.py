@@ -2,8 +2,11 @@ import asyncio
 import json
 import logging
 import os
+import re
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import BoundedSemaphore
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -19,10 +22,11 @@ from date_rules import apply_ad_dates, with_ad_dates
 from .corrections import correction_matches
 from .db import (Audit, Document, Job, LayoutTemplate, Notification, Person, ProfileFact, Session, SourcePage,
                  Translation, Upload, Usage, User, now)
+from .highlights import apply_highlights, highlight_list
 from .layouts import learn_approved_translation, template_from
 from .profiles import extraction_states, profile_query, profile_sections
 from .security import COOKIE, CSRF_COOKIE, SECURE, authenticate, authenticated, database, find_session, issue_session, redis, same_origin
-from .storage import MAX_BYTES, allocate, path_for, render_page, save_stream, source_pdf, validate_word
+from .storage import MAX_BYTES, allocate, path_for, render_page, same_word_contents, save_stream, source_pdf, validate_word
 from .workspaces import (PENDING_JOB_STATUSES, grouping_preferences, pending_translation, person_for,
                          queue, resource_for, snapshot, translate, validate_pages, visible_people, write_pages)
 
@@ -30,6 +34,7 @@ app = FastAPI(title="Nepali Document Intelligence", docs_url=None, redoc_url=Non
 api = APIRouter(prefix="/api/v1")
 db_dep = Depends(database)
 auth_dep = Depends(authenticated)
+live_previews = BoundedSemaphore(2)
 
 
 @app.middleware("http")
@@ -116,6 +121,16 @@ class TranslationInput(BaseModel):
 
 class QueueTranslationInput(TranslationInput):
     layout_template_id: UUID | None = None
+
+
+class HighlightEdit(BaseModel):
+    id: int = Field(ge=0)
+    text: str = Field(min_length=1, max_length=3000, pattern=re.compile(r"^[^\x00-\x1f\ud800-\udfff\ufffe\uffff]+\Z"))
+    confirmed: bool = False
+
+
+class HighlightEdits(BaseModel):
+    edits: list[HighlightEdit] = Field(min_length=1, max_length=500)
 
 
 class ProfileExtractionInput(BaseModel):
@@ -637,6 +652,10 @@ def save_layout_template(identifier: UUID, body: TemplateInput, user=auth_dep, d
 @api.get("/documents/{document_id}/translations")
 def versions(document_id: UUID, user=auth_dep, db=db_dep):
     resource_for(db, user, Document, document_id)
+    pending_previews = {payload.get("translation_id") for payload in db.scalars(
+        select(Job.payload).where(Job.document_id == document_id, Job.job_type == "preview",
+                                  Job.status.in_(PENDING_JOB_STATUSES))
+    )}
     candidate, applied = aliased(LayoutTemplate), aliased(LayoutTemplate)
     query = (select(Translation, candidate.approval_status, func.coalesce(applied.version, candidate.version))
              .outerjoin(candidate, candidate.id == Translation.layout_candidate_id)
@@ -644,7 +663,8 @@ def versions(document_id: UUID, user=auth_dep, db=db_dep):
              .where(Translation.document_id == document_id).order_by(Translation.created_at.desc()).limit(100))
     return [fields(row, "id version source_revision correction_base_id review_status review_notes model verification_method "
                         "layout_template_id layout_status profile_status profile_conflicts created_at")
-            | {"has_preview": bool(row.preview_storage_key), "layout_candidate_status": candidate_status,
+            | {"has_preview": bool(row.preview_storage_key), "preview_pending": str(row.id) in pending_previews,
+               "layout_candidate_status": candidate_status,
                "layout_version": layout_version} for row, candidate_status, layout_version in db.execute(query)]
 
 
@@ -685,26 +705,40 @@ def queue_preview(identifier: UUID, user=auth_dep, db=db_dep):
 def corrected_translation(document_id: UUID, file: UploadFile = File(),
                           base_version_id: UUID | None = Form(None), user=auth_dep, db=db_dep):
     document = resource_for(db, user, Document, document_id)
-    person_for(db, user, document.person_id, lock=True)
-    db.refresh(document, with_for_update=True)
-    if document.grouping_status != "CONFIRMED":
-        raise HTTPException(409, "Confirm grouping before adding a corrected DOCX")
+    base = translation_for(db, user, base_version_id) if base_version_id is not None else None
+    if base is not None and base.document_id != document.id:
+        raise HTTPException(404, "Base translation unavailable")
+    return save_corrected_translation(db, user, document, base, file.file.read(MAX_BYTES + 1), allow_archived=True)
+
+
+def editable_translation(db, user, document, base, *, lock=False, allow_archived=False):
+    person = person_for(db, user, document.person_id, lock=lock)
+    if lock:
+        db.refresh(document, with_for_update=True)
+    if document.deleted_at or person.deleted_at:
+        raise HTTPException(404, "Translation unavailable")
+    if document.grouping_status != "CONFIRMED" or (not allow_archived and (document.archived_at or person.archived_at)):
+        raise HTTPException(409, "Select an active, confirmed document")
     pages = snapshot(db, document.id)
-    base = None
-    if base_version_id is not None:
-        base = db.scalar(select(Translation).where(Translation.id == base_version_id, Translation.document_id == document.id))
-        if base is None:
-            raise HTTPException(404, "Base translation unavailable")
-        if base.source_revision != document.revision or base.source_pages != pages:
-            raise HTTPException(409, "Select a translation of the current source revision as the base")
-    data = file.file.read(MAX_BYTES + 1)
+    if base is not None and (base.source_revision != document.revision or base.source_pages != pages):
+        raise HTTPException(409, "Select a translation of the current source revision as the base")
+    return pages
+
+
+def save_corrected_translation(db, user, document, base, data, *, deduplicate=False, allow_archived=False):
+    pages = editable_translation(db, user, document, base, lock=True, allow_archived=allow_archived)
     try:
         validate_word(data)
         data = apply_ad_dates(data)
         validate_word(data)
     except (ValueError, OSError):
         raise HTTPException(422, "Invalid or unsupported Word document") from None
-    version = db.scalar(select(func.max(Translation.version)).where(Translation.document_id == document_id)) or 0
+    latest = db.scalar(select(Translation).where(Translation.document_id == document.id)
+                       .order_by(Translation.version.desc()).limit(1))
+    if deduplicate and latest is not None and latest.correction_base_id == base.id:
+        if same_word_contents(path_for(latest.docx_storage_key).read_bytes(), data):
+            return fields(latest, "id version")
+    version = latest.version if latest else 0
     key, path = allocate("translations")
     try:
         with path.open("xb") as stream:
@@ -724,6 +758,54 @@ def corrected_translation(document_id: UUID, file: UploadFile = File(),
         path.unlink(missing_ok=True)
         raise
     return fields(row, "id version")
+
+
+@api.get("/translations/{identifier}/highlights")
+def list_highlights(identifier: UUID, user=auth_dep, db=db_dep):
+    row = translation_for(db, user, identifier)
+    try:
+        data = path_for(row.docx_storage_key).read_bytes()
+        validate_word(data)
+        return highlight_list(data)
+    except (ValueError, OSError):
+        raise HTTPException(422, "Highlights could not be read") from None
+
+
+def highlighted_changes(row, body):
+    try:
+        data = path_for(row.docx_storage_key).read_bytes()
+        validate_word(data)
+        result = apply_highlights(data, body.edits)
+        validate_word(result)
+        return result
+    except (ValueError, OSError):
+        raise HTTPException(422, "Highlight changes could not be applied") from None
+
+
+@api.post("/translations/{identifier}/highlights/preview")
+def preview_highlights(identifier: UUID, body: HighlightEdits, user=auth_dep, db=db_dep):
+    from .worker import render_word_pdf
+
+    row = translation_for(db, user, identifier)
+    document = resource_for(db, user, Document, row.document_id)
+    editable_translation(db, user, document, row)
+    data = apply_ad_dates(highlighted_changes(row, body))
+    db.rollback()
+    if not live_previews.acquire(blocking=False):
+        raise HTTPException(429, "The preview renderer is busy. Try the preview again shortly.")
+    try:
+        return Response(render_word_pdf(data), media_type="application/pdf")
+    except (OSError, subprocess.SubprocessError):
+        raise HTTPException(503, "Edited preview is unavailable. You can still save the revision.") from None
+    finally:
+        live_previews.release()
+
+
+@api.post("/translations/{identifier}/highlights", status_code=201)
+def save_highlights(identifier: UUID, body: HighlightEdits, user=auth_dep, db=db_dep):
+    row = translation_for(db, user, identifier)
+    document = resource_for(db, user, Document, row.document_id)
+    return save_corrected_translation(db, user, document, row, highlighted_changes(row, body), deduplicate=True)
 
 
 def translation_corrections(db, person, document, row):

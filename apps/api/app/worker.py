@@ -89,20 +89,25 @@ def identify(db, job, report_usage):
             translate(db, document, job.requested_by, job.payload["verify"])
 
 
-def preview(source):
+def render_word_pdf(data):
     with tempfile.TemporaryDirectory() as folder:
         work = Path(folder)
         local = work / "translation.docx"
-        local.write_bytes(source.read_bytes())
+        local.write_bytes(data)
         subprocess.run(
             ["soffice", f"-env:UserInstallation={(work / 'profile').as_uri()}", "--headless",
              "--convert-to", "pdf", "--outdir", str(work), str(local)],
             check=True, timeout=90, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        key, target = allocate("previews")
-        target.write_bytes(local.with_suffix(".pdf").read_bytes())
-        return key
+        return local.with_suffix(".pdf").read_bytes()
+
+
+def preview(source):
+    pdf = render_word_pdf(source.read_bytes())
+    key, target = allocate("previews")
+    target.write_bytes(pdf)
+    return key
 
 
 class Cancelled(Exception):

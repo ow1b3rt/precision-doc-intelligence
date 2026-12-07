@@ -18,6 +18,15 @@ AREAS = {"originals", "translations", "previews", "exports", "temporary"}
 pdf_lock = RLock()
 
 
+def same_word_contents(left, right):
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    with ZipFile(BytesIO(left)) as before, ZipFile(BytesIO(right)) as after:
+        names = set(before.namelist())
+        return names == set(after.namelist()) and all(before.read(name) == after.read(name) for name in names)
+
+
 def validate_word(data):
     from io import BytesIO
     from zipfile import BadZipFile, ZipFile

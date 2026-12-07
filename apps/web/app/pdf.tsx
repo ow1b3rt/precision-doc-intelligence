@@ -7,7 +7,7 @@ import { Button } from "./ui";
 
 const zoomLevels = [75, 100, 125, 150, 200];
 
-export function Pdf({ url, label }: { url: string; label: string }) {
+export function Pdf({ url, label, blob }: { url: string; label: string; blob?: Blob }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const frame = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -32,20 +32,28 @@ export function Pdf({ url, label }: { url: string; label: string }) {
   useEffect(() => {
     let active = true;
     let task: PDFDocumentLoadingTask | undefined;
+    setLoadFailed(false);
+    setRenderFailed(false);
+    setPdf(undefined);
+    setRenderedPage(0);
     async function open() {
       const pdfjs = await import("pdfjs-dist");
+      const data = await blob?.arrayBuffer();
       if (!active) return;
       pdfjs.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
-      task = pdfjs.getDocument({ url, enableXfa: false });
+      task = pdfjs.getDocument({ ...(data ? { data } : { url }), enableXfa: false });
       const document = await task.promise;
-      if (active) setPdf(document);
+      if (active) {
+        setPage(previous => Math.min(previous, document.numPages));
+        setPdf(document);
+      }
     }
     void open().catch(() => { if (active) setLoadFailed(true); });
     return () => {
       active = false;
       void task?.destroy().catch(() => {});
     };
-  }, [url]);
+  }, [url, blob]);
 
   const width = zoom === "page" || zoom === "width" ? size.width : 1;
   const height = zoom === "page" ? size.height : 1;

@@ -1,11 +1,14 @@
 import { expect, test } from "@playwright/test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import type { DocumentRow, ProfileFact } from "../app/client";
 
-function samplePdf() {
+function samplePdf(pages: 1 | 2 = 2) {
   const stream = "BT /F1 20 Tf 20 100 Td (Synthetic preview) Tj ET";
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+    `<< /Type /Pages /Kids [${pages === 2 ? "3 0 R 6 0 R" : "3 0 R"}] /Count ${pages} >>`,
     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 250 150] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
     "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
@@ -296,3 +299,181 @@ test("inspect and confirm one or several existing page groups", async ({ page, c
     { documents: [{ id: "manual", revision: 2 }], translation: "none" },
   ]);
 });
+test("reviews highlighted text with the translated preview", async ({ page, context }) => {
+  await context.addCookies([{ name: "ndi_session", value: "synthetic", url: "http://localhost:3000", httpOnly: true }]);
+  const version = { id: "v1", version: 1, source_revision: 1, has_preview: true, review_status: "UNREVIEWED", review_notes: "" };
+  let saved = false;
+  let savedPreviewReady = false;
+  let previewed: unknown;
+  let edits: unknown;
+  await page.route("**/api/v1/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    const reply = (json: unknown) => route.fulfill({ json });
+    if (path.endsWith("/auth/me")) return reply({ username: "operator", display_name: "Operator", role: "operator" });
+    if (path.endsWith("/translations")) return reply(saved ? [{
+      ...version, id: "v2", version: 2, has_preview: savedPreviewReady,
+      preview_pending: !savedPreviewReady,
+    }, version] : [version]);
+    if (path.endsWith("/highlights/preview")) {
+      previewed = route.request().postDataJSON();
+      return route.fulfill({ body: samplePdf(1), contentType: "application/pdf" });
+    }
+    if (path.endsWith("/highlights")) {
+      if (route.request().method() === "POST") {
+        edits = route.request().postDataJSON();
+        saved = true;
+        return reply({ id: "v2", version: 2 });
+      }
+      return reply(saved ? [] : [{ id: 0, text: "Synthetic Example", context: "Full name: Synthetic Example" }]);
+    }
+    if (path.endsWith("/preview") || path.endsWith("/source")) {
+      return route.fulfill({ body: samplePdf(), contentType: "application/pdf" });
+    }
+    return reply([]);
+  });
+
+  await page.goto("/people/p1/review/d1");
+  await page.getByRole("link", { name: "Review highlights" }).click();
+  await expect(page).toHaveURL(/\/review\/d1\/highlights\/v1$/);
+  await expect(page.getByRole("heading", { name: "Review highlights" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Human review" })).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Original document" })).toHaveCount(0);
+  await expect(page.getByRole("group", { name: "Preview layout" })).toHaveCount(0);
+  await page.getByLabel("Highlighted text").fill("Confirmed Example");
+  await page.getByRole("button", { name: "Confirm highlight" }).click();
+  await expect(page.getByText("Preview updated")).toBeVisible();
+  const translated = page.getByRole("region", { name: "Translated document" });
+  const open = translated.getByRole("link", { name: "Open translated document PDF in new tab" });
+  await expect(open).toHaveAttribute("href", /^blob:/);
+  await expect(translated.getByText("Page 1 of 1")).toBeVisible();
+  await expect(translated.getByRole("img")).toBeVisible();
+  await expect(translated.getByRole("alert")).toHaveCount(0);
+  expect(previewed).toEqual({ edits: [{ id: 0, text: "Confirmed Example", confirmed: true }] });
+  await page.getByRole("button", { name: "Save as new version" }).click();
+  await expect(page).toHaveURL(/\/review\/d1\/highlights\/v2$/);
+  expect(edits).toEqual(previewed);
+  await expect(page.getByText("Generating PDF preview…")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Retry preview" })).toHaveCount(0);
+  savedPreviewReady = true;
+  await expect(open).toHaveAttribute("href", "/api/v1/translations/v2/preview", { timeout: 10000 });
+  await expect(translated.getByRole("img")).toBeVisible();
+  await page.getByRole("link", { name: "Document review" }).click();
+  await expect(page).toHaveURL(/\/review\/d1\/v2$/);
+  await expect(page.getByLabel("Translation version")).toHaveValue("v2");
+  await expect(page.getByRole("heading", { name: "Document review" })).toBeVisible();
+});
+
+for (const sample of ["citizenship", "land", "legacy inline oval", "oval with custom text bounds"]) {
+  test(`edits and reopens a synthetic ${sample} DOCX in the browser`, async ({ page, context }) => {
+    await page.setViewportSize({ width: 1460, height: 1020 });
+    await context.addCookies([{ name: "ndi_session", value: "synthetic", url: "http://localhost:3000", httpOnly: true }]);
+    let fixture = readFileSync(join(__dirname, "fixtures", `synthetic-${sample === "land" ? "land" : "citizenship"}.docx`));
+    if (sample === "legacy inline oval" || sample === "oval with custom text bounds") {
+      const parts = unzipSync(fixture);
+      const xml = strFromU8(parts["word/document.xml"]);
+      parts["word/document.xml"] = strToU8(sample === "legacy inline oval"
+        ? xml.replace(
+          /<v:oval id="Shape1"[^>]*><v:textbox[^>]*>/,
+          '<v:oval style="width:76pt;height:28pt;v-text-anchor:middle" strokecolor="#777777" strokeweight="0.75pt">'
+          + '<v:fill color="#FFFFFF" opacity="0"/><v:stroke color="#777777"/>'
+          + '<v:textbox inset="0,0,0,0" style="v-text-anchor:middle">',
+        )
+        : xml.replace(/(<v:oval id="Shape1"[^>]*>)/, '$1<v:path textboxrect="5500,5500,16000,16000"/>'));
+      fixture = Buffer.from(zipSync(parts));
+    }
+    const version = { id: "v1", version: 1, source_revision: 1, has_preview: false, review_status: "UNREVIEWED", review_notes: "" };
+    let revised: Buffer | undefined;
+    await page.route("**/api/v1/**", async route => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (path.endsWith("/auth/me")) return route.fulfill({ json: { username: "operator", display_name: "Operator", role: "operator" } });
+      if (path.endsWith("/events")) return route.fulfill({ contentType: "text/event-stream", body: "data: []\n\n" });
+      if (path.endsWith("/translations")) {
+        return route.fulfill({ json: revised ? [{ ...version, id: "v2", version: 2 }, version] : [version] });
+      }
+      if (path.endsWith("/download")) {
+        return route.fulfill({
+          body: path.includes("/v2/") ? revised! : fixture,
+          contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        });
+      }
+      if (path.endsWith("/corrected-translation")) {
+        const posted = request.postDataBuffer()!;
+        const boundary = request.headers()["content-type"].split("boundary=")[1];
+        const start = posted.indexOf("\r\n\r\n") + 4;
+        const end = posted.indexOf(`\r\n--${boundary}`, start);
+        expect(posted.subarray(end).toString()).toContain('name="base_version_id"\r\n\r\nv1');
+        revised = posted.subarray(start, end);
+        const xml = strFromU8(unzipSync(revised)["word/document.xml"]);
+        expect(xml.match(/<w:txbxContent[ >]/g)).toHaveLength(4);
+        expect(xml).toContain('w:val="yellow"');
+        expect(xml).toContain("Coat of Arms");
+        expect(xml).toMatch(/<w:pgSz(?=[^>]*w:w="12240")(?=[^>]*w:h="15840")/);
+        if (sample === "land") {
+          expect(xml).toContain('<w:gridSpan w:val="2"');
+          expect(xml).toContain("<wp:posOffset>2235200</wp:posOffset>");
+        } else {
+          expect(xml).toContain("margin-left:176pt;margin-top:181pt;width:145pt");
+        }
+        return route.fulfill({ status: 201, json: { id: "v2", version: 2 } });
+      }
+      return route.fulfill({ json: [] });
+    });
+
+    await page.goto("/people/p1/review/d1");
+    await page.getByRole("link", { name: "Full edit" }).click();
+    await expect(page).toHaveURL(/\/edit\/v1$/);
+    const legacy = sample === "legacy inline oval";
+    const oval = page.locator(legacy ? ".legacy-emblem" : '[data-emblem-label="Coat of Arms"]');
+    await expect(oval).toBeVisible();
+    if (legacy) {
+      const label = oval.getByText("Coat of Arms");
+      await expect(label).toBeVisible();
+      const geometry = await label.evaluate(element => {
+        const shape = element.parentElement!.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        const text = range.getBoundingClientRect();
+        return {
+          centered: Math.abs(text.x + text.width / 2 - (shape.x + shape.width / 2)) < 1,
+          fits: text.width < shape.width && text.height < shape.height,
+        };
+      });
+      expect(geometry).toEqual({ centered: true, fits: true });
+    } else {
+      await expect(oval.locator("svg").first()).toBeVisible();
+      if (sample === "oval with custom text bounds") {
+        await expect(oval).toHaveAttribute("data-emblem-from-model", "");
+      }
+      const paintedLabel = await oval.evaluate(element => getComputedStyle(element, "::after").content);
+      expect(paintedLabel).toContain('"Coat of Arms"');
+    }
+    const name = page.getByText("Synthetic Name", { exact: true });
+    await name.click();
+    await page.keyboard.press("End");
+    await page.keyboard.press("Control+Shift+ArrowLeft");
+    await page.keyboard.type("Person");
+    await expect(page.getByText("Synthetic Person", { exact: true })).toBeVisible();
+    const address = page.getByText("Synthetic Address", { exact: true });
+    const bounds = await address.evaluate(element => {
+      const rect = element.closest("[data-drawing-node-id]")!.getBoundingClientRect();
+      return { x: rect.x + rect.width * .3, y: rect.y + 1 };
+    });
+    await page.mouse.click(bounds.x, bounds.y);
+    await page.mouse.move(bounds.x, bounds.y);
+    await page.mouse.down();
+    await page.mouse.move(bounds.x + 28, bounds.y, { steps: 10 });
+    await page.mouse.up();
+    await page.getByRole("button", { name: "Save as new version" }).click();
+    await expect(page).toHaveURL(/\/review\/d1\/v2$/);
+    await expect(page.getByLabel("Translation version")).toHaveValue("v2");
+    await page.getByRole("link", { name: "Full edit" }).click();
+    await expect(page.getByText("Synthetic Person", { exact: true })).toBeVisible();
+    await expect(oval).toBeVisible();
+    await expect(page.getByText("Photo", { exact: true })).toBeVisible();
+    if (sample === "land") await expect(page.getByText("Synthetic Plot Register", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save as new version" })).toBeDisabled();
+    await page.getByRole("button", { name: "Back to review" }).click();
+    await expect(page.getByLabel("Translation version")).toHaveValue("v2");
+  });
+}

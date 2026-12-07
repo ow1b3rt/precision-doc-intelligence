@@ -4,13 +4,19 @@ import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tan
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Bell, ClipboardList, Columns2, FileStack, FolderOpen, LayoutDashboard, LogOut, Maximize, Plus, Settings as SettingsIcon, UploadCloud, UserRound, X } from "lucide-react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
-import { API, displayDate, request, upload, type CorrectionReview, type DocumentRow, type Job, type Notice, type Original, type Person, type Profile, type ProfileFact, type SourcePage, type UploadResult, type Version } from "./client";
+import { API, csrf, displayDate, request, upload, type CorrectionReview, type DocumentRow, type Job, type Notice, type Original, type Person, type Profile, type ProfileFact, type SourcePage, type UploadResult, type Version } from "./client";
 import { Pdf } from "./pdf";
 import { Button } from "./ui";
+
+const WordEditor = dynamic(() => import("./word-editor").then(module => module.WordEditor), {
+  ssr: false,
+  loading: () => <p role="status">Opening editor…</p>,
+});
 
 type User = { username: string; display_name: string; role: string };
 const loginSchema = z.object({ username: z.string().min(1).max(80), password: z.string().min(1).max(256) });
@@ -327,12 +333,11 @@ function subscribeToReviewWidth(change: () => void) {
   return () => media.removeEventListener("change", change);
 }
 
-function ReviewScreen({ person, id }: { person: string; id: string }) {
+type DraftPreview = { url: string; blob: Blob };
+
+function ReviewScreen({ person, id, initialVersion = "" }: { person: string; id: string; initialVersion?: string }) {
   const versions = useData<Version[]>(`/documents/${id}/translations`, 5000);
-  const [selected, setSelected] = useState("");
-  const [view, setView] = useState<"compare" | "original" | "translation">();
-  const compact = useSyncExternalStore(subscribeToReviewWidth, () => window.matchMedia(compactReview).matches, () => false);
-  const activeView = view ?? (compact ? "original" : "compare");
+  const [selected, setSelected] = useState(initialVersion);
   const version = versions.data?.find(row => row.id === selected) ?? versions.data?.[0];
   const action = useAction();
   return <div className="stack document-review">
@@ -345,25 +350,11 @@ function ReviewScreen({ person, id }: { person: string; id: string }) {
         {version.layout_status && <span className="pill">{version.layout_status === "APPLIED" ? `Template v${version.layout_version} applied` : "Template layout needs review"}</span>}
         {version.layout_candidate_status && <span className="pill">Layout v{version.layout_version} {version.layout_candidate_status === "APPROVED" ? "ready for reuse" : "saved for review"}</span>}
         {!!version.profile_conflicts && <Link href={`/people/${person}/knowledge-base`}>Review profile evidence</Link>}
+        <Button asChild><Link href={`/people/${person}/review/${id}/highlights/${version.id}`}>Review highlights</Link></Button>
+        <Button asChild><a href={`/people/${person}/review/${id}/edit/${version.id}`}>Full edit</a></Button>
         <Button asChild><a href={`${API}/translations/${version.id}/download`}>Download DOCX</a></Button>
       </div>}
-      <div className="row review-views" role="group" aria-label="Preview layout">
-        <Button aria-pressed={activeView === "compare"} onClick={() => setView("compare")}><Columns2 size={17} aria-hidden="true" /> Compare</Button>
-        <Button aria-pressed={activeView === "original"} onClick={() => setView("original")}><Maximize size={16} aria-hidden="true" /> Full-width original</Button>
-        <Button aria-pressed={activeView === "translation"} onClick={() => setView("translation")}><Maximize size={16} aria-hidden="true" /> Full-width translation</Button>
-      </div>
-      <div className="review-previews" data-view={activeView}>
-        <div className="panel review-pane review-original" hidden={activeView === "translation"}><h2>Original</h2>
-          <Pdf key={version?.id ?? id} url={version ? `${API}/translations/${version.id}/source` : `${API}/documents/${id}/preview`} label="Original document" /></div>
-        <div className="panel review-pane review-translation" hidden={activeView === "original"}><h2>Translation</h2>
-          {version?.has_preview ? <Pdf key={version.id} url={`${API}/translations/${version.id}/preview`} label="Translated document" />
-            : <div className="preview-empty stack">
-              <p className="muted">{version ? "The PDF preview is unavailable. You can still download the DOCX." : "A translation will appear here after processing."}</p>
-              {version && <div><Button disabled={action.busy} onClick={() => void action.run(() =>
-                request(`/translations/${version.id}/preview`, "POST"), "Preview queued.")}>Retry preview</Button></div>}
-            </div>}
-        </div>
-      </div>
+      <ReviewPreviews documentId={id} version={version} />
       {action.status}
       {version?.correction_base_id && <CorrectionPanel key={`corrections-${version.id}`} version={version} />}
       {version && <form key={`review-${version.id}`} className="panel stack" onSubmit={event => {
@@ -394,6 +385,185 @@ function ReviewScreen({ person, id }: { person: string; id: string }) {
         <div><Button disabled={action.busy}>Add corrected version</Button></div></form>
     </State>
   </div>;
+}
+
+function WordEditorScreen({ person, id, versionId }: { person: string; id: string; versionId: string }) {
+  const versions = useData<Version[]>(`/documents/${id}/translations`);
+  const review = `/people/${person}/review/${id}`;
+  return <State query={versions}>
+    {versions.data?.some(version => version.id === versionId)
+      ? <WordEditor documentId={id} version={versionId} close={saved => window.location.assign(`${review}/${saved ?? versionId}`)} />
+      : <div className="panel stack"><p>Translation version unavailable.</p><a href={review}>Back to review</a></div>}
+  </State>;
+}
+
+function ReviewPreviews({ documentId, version, draft, translatedOnly = false }: {
+  documentId: string;
+  version?: Version;
+  draft?: DraftPreview;
+  translatedOnly?: boolean;
+}) {
+  const [view, setView] = useState<"compare" | "original" | "translation">();
+  const compact = useSyncExternalStore(subscribeToReviewWidth, () => window.matchMedia(compactReview).matches, () => false);
+  const activeView = translatedOnly ? "translation" : view ?? (compact ? "original" : "compare");
+  const previewUrl = draft?.url || (version?.has_preview ? `${API}/translations/${version.id}/preview` : "");
+  const action = useAction();
+  return <div className="stack review-preview-panel">
+    {!translatedOnly && <div className="row review-views" role="group" aria-label="Preview layout">
+      <Button aria-pressed={activeView === "compare"} onClick={() => setView("compare")}><Columns2 size={17} aria-hidden="true" /> Compare</Button>
+      <Button aria-pressed={activeView === "original"} onClick={() => setView("original")}><Maximize size={16} aria-hidden="true" /> Full-width original</Button>
+      <Button aria-pressed={activeView === "translation"} onClick={() => setView("translation")}><Maximize size={16} aria-hidden="true" /> Full-width translation</Button>
+    </div>}
+    <div className="review-previews" data-view={activeView}>
+      {!translatedOnly && <div className="panel review-pane review-original" hidden={activeView === "translation"}><h2>Original</h2>
+        <Pdf key={version?.id ?? documentId} url={version ? `${API}/translations/${version.id}/source` : `${API}/documents/${documentId}/preview`} label="Original document" /></div>}
+      <div className="panel review-pane review-translation" hidden={activeView === "original"}><h2>Translation</h2>
+        {version && previewUrl ? <Pdf key={version.id} url={previewUrl} blob={draft?.blob} label="Translated document" />
+          : <div className="preview-empty stack">
+            {version?.preview_pending ? <p role="status" className="muted">Generating PDF preview…</p>
+              : <p className="muted">{version ? "The PDF preview is unavailable. You can still download the DOCX." : "A translation will appear here after processing."}</p>}
+            {version && !version.preview_pending && <div><Button disabled={action.busy} onClick={() => void action.run(() =>
+              request(`/translations/${version.id}/preview`, "POST"), "Preview queued.")}>Retry preview</Button></div>}
+          </div>}
+      </div>
+    </div>
+    {action.status}
+  </div>;
+}
+
+function HighlightReviewScreen({ person, id, versionId }: { person: string; id: string; versionId: string }) {
+  const router = useRouter();
+  const versions = useData<Version[]>(`/documents/${id}/translations`, 5000);
+  const [draft, setDraft] = useState<DraftPreview>();
+  const [saved, setSaved] = useState<Version>();
+  const version = versions.data?.find(row => row.id === versionId) ?? (saved?.id === versionId ? saved : undefined);
+  const review = `/people/${person}/review/${id}`;
+  return <div className="stack document-review">
+    <header className="stack">
+      <Link href={`${review}/${versionId}`}>← Document review</Link>
+      <div className="row between"><h1>Review highlights</h1>{version && <span>Version {version.version}</span>}</div>
+    </header>
+    <State query={versions}>
+      {version ? <div className="highlight-workbench">
+        <HighlightReview key={version.id} version={version} onPreview={setDraft}
+          onSave={result => {
+            setDraft(undefined);
+            setSaved({ ...version, ...result, has_preview: false, preview_pending: true, correction_base_id: version.id,
+              verification_method: null, review_status: "UNREVIEWED", review_notes: "" });
+            router.replace(`${review}/highlights/${result.id}`, { scroll: false });
+          }} />
+        <ReviewPreviews documentId={id} version={version} draft={draft} translatedOnly />
+      </div> : <p className="panel muted">Translation version unavailable.</p>}
+    </State>
+  </div>;
+}
+
+type Mark = { id: number; text: string; context: string };
+type MarkEdit = { id: number; text: string; confirmed: boolean };
+
+function HighlightReview({ version, onPreview, onSave }: {
+  version: Version;
+  onPreview: (preview: DraftPreview | undefined) => void;
+  onSave: (version: { id: string; version: number }) => void;
+}) {
+  const endpoint = `/translations/${version.id}/highlights`;
+  const highlights = useData<Mark[]>(endpoint);
+  const action = useAction();
+  const [selected, setSelected] = useState(0);
+  const [edits, setEdits] = useState<Record<number, MarkEdit>>({});
+  const [previewStatus, setPreviewStatus] = useState("");
+  const preview = useRef("");
+  const previewRequest = useRef(Promise.resolve());
+  const items = highlights.data ?? [];
+  const item = items[selected];
+  const active = item && (edits[item.id] ?? { id: item.id, text: item.text, confirmed: false });
+  const changes = Object.values(edits);
+  const valid = changes.every(change => change.text.trim().length > 0);
+
+  useEffect(() => () => {
+    if (preview.current) URL.revokeObjectURL(preview.current);
+  }, []);
+
+  useEffect(() => {
+    let current = true;
+    const changes = Object.values(edits);
+    if (!changes.length) {
+      if (preview.current) URL.revokeObjectURL(preview.current);
+      preview.current = "";
+      onPreview(undefined);
+      return;
+    }
+    if (!changes.every(change => change.text.trim())) return;
+    const timer = window.setTimeout(() => {
+      setPreviewStatus("Updating preview…");
+      previewRequest.current = previewRequest.current.then(async () => {
+        if (!current) return;
+        try {
+          const response = await fetch(API + endpoint + "/preview", {
+            method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf() },
+            body: JSON.stringify({ edits: changes }),
+          });
+          if (!response.ok) throw new Error();
+          const blob = await response.blob();
+          if (!current) return;
+          if (preview.current) URL.revokeObjectURL(preview.current);
+          preview.current = URL.createObjectURL(blob);
+          onPreview({ url: preview.current, blob });
+          setPreviewStatus("Preview updated");
+        } catch {
+          if (current) setPreviewStatus("Preview unavailable. You can still save your edits.");
+        }
+      });
+    }, 850);
+    return () => {
+      window.clearTimeout(timer);
+      current = false;
+    };
+  }, [edits, endpoint, onPreview]);
+
+  function update(change: MarkEdit) {
+    if (!item) return;
+    setPreviewStatus("");
+    setEdits(previous => {
+      const next = { ...previous };
+      if (!change.confirmed && change.text === item.text) delete next[change.id];
+      else next[change.id] = change;
+      return next;
+    });
+  }
+
+  return <section className="panel stack highlight-controls" aria-label="Highlight edits">
+    <div className="row between">
+      <h2>Highlight edits</h2>
+      {items.length > 0 && <label>Highlight<select value={selected} onChange={event => setSelected(Number(event.target.value))}>
+        {items.map((mark, index) => <option key={mark.id} value={index}>
+          {index + 1}. {mark.text.slice(0, 70)}{edits[mark.id]?.confirmed ? " (confirmed)" : ""}
+        </option>)}
+      </select></label>}
+    </div>
+    <State query={highlights}>
+      {item && active ? <>
+        <p className="muted">{item.context}</p>
+        <label>Highlighted text<input value={active.text} maxLength={3000} onChange={event =>
+          update({ ...active, text: event.target.value, confirmed: false })} /></label>
+        <div className="row">
+          <Button type="button" disabled={!selected} onClick={() => setSelected(selected - 1)}>Previous</Button>
+          <Button type="button" disabled={!active.text.trim()} aria-pressed={active.confirmed} onClick={() => {
+            update({ ...active, confirmed: !active.confirmed });
+            if (!active.confirmed && selected + 1 < items.length) setSelected(selected + 1);
+          }}>{active.confirmed ? "Mark uncertain" : "Confirm highlight"}</Button>
+          <Button type="button" disabled={selected + 1 === items.length} onClick={() => setSelected(selected + 1)}>Next</Button>
+          <Button type="button" variant="primary" disabled={action.busy || !changes.length || !valid} onClick={() =>
+            void action.run(async () => {
+              const result = await request<{ id: string; version: number }>(endpoint, "POST", { edits: changes });
+              onSave(result);
+            }, "New version saved.")}>Save as new version</Button>
+          <span role="status" className="muted">{changes.length ? previewStatus : ""}</span>
+        </div>
+      </> : <p className="muted">No editable highlights in this version.</p>}
+    </State>
+    {action.status}
+  </section>;
 }
 
 function CorrectionPanel({ version }: { version: Version }) {
@@ -677,7 +847,13 @@ function PrivateWorkspace({ route }: { route: string[] }) {
       }, "Signed out.")}><LogOut size={16} /> Sign out</Button></div>{action.status}</footer>
   </aside><main className="content">
     {current === "" && <People dashboard />}
-    {current === "people" && (route[1] ? route[2] === "review" && route[3] ? <ReviewScreen person={route[1]} id={route[3]} />
+    {current === "people" && (route[1] ? route[2] === "review" && route[3] ? (
+      route[4] === "highlights" && route[5]
+        ? <HighlightReviewScreen key={route[3]} person={route[1]} id={route[3]} versionId={route[5]} />
+        : route[4] === "edit" && route[5]
+        ? <WordEditorScreen key={route[5]} person={route[1]} id={route[3]} versionId={route[5]} />
+        : <ReviewScreen key={`${route[3]}:${route[4] ?? ""}`} person={route[1]} id={route[3]} initialVersion={route[4]} />
+    )
       : <PersonWorkspace key={`${route[1]}:${route[2] ?? ""}`} id={route[1]} initialTab={route[2] === "knowledge-base" ? "Knowledge base" : "Documents"} /> : <People dashboard={false} />)}
     {current === "queue" && <div className="stack"><h1>Processing queue</h1><Queue /></div>}
     {current === "notifications" && <div className="stack"><h1>Notifications</h1><Notices /></div>}

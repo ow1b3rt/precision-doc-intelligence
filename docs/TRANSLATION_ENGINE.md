@@ -10,6 +10,14 @@ Web translation adds a draft instruction to extract a separate, source-linked pr
 
 Usage records identify the operation, actual model, attempt number, provider request duration, and reported input, output, cached and reasoning tokens. Responses observed before an ordinary job failure are recorded with that attempt. Requests without returned usage and work interrupted by process termination may be absent. For a comparison of Terra, Sol and Astra, use the model overrides and the evaluation described in [testing](TESTING.md).
 
+## Review and editing
+
+Translation and verification instructions require native yellow highlighting on every personal name for human confirmation, including names already printed in English. The engine also checks explicitly labeled personal-name fields before delivery. Existing versions retain their original highlights.
+
+In Document review, select **Review highlights** to open the selected version on a dedicated page with editing controls and the translated preview. The edited PDF preview refreshes as you type. **Confirm highlight** clears the yellow mark in the draft and advances to the next item. Replacing a reading without confirming it keeps the yellow mark. **Save as new version** opens the new version on the same review page and keeps its link to the version you reviewed. **Document review** returns to the selected version and provides the original preview.
+
+**Full edit** opens the selected DOCX in the browser using EigenPal's React editor. **Save as new version** returns to Document review, links the result to the version you edited, and queues the LibreOffice PDF preview. The browser editor may wrap text differently in tight shapes, so use the saved PDF to check exported layout. **Corrected Word document** also accepts files edited in desktop Word or LibreOffice.
+
 ## Dates
 
 Translation, full verification, regional verification, and profile extraction use `prompts/calendar.md` for every document type. The engine retains the B.S. transcription for verification and displays only the Gregorian date in new Word outputs, including table cells, headers and footers. For example, a source date of `2080/01/01 B.S.` is delivered as `2023-04-14 A.D.`. The pinned `nepali-datetime` calendar table covers B.S. `1975-01-01` through `2100-12-30`. An incomplete, uncertain, invalid, or out-of-range B.S. date displays a native yellow-highlighted em dash. Corrected DOCX uploads apply the same date formatting. Previously saved DOCX versions are immutable.

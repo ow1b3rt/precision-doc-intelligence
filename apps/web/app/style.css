@@ -44,11 +44,51 @@ td small { display: block; }
 .tabs button[aria-pressed=true] { border-bottom: 2px solid var(--accent); border-radius: 0; }
 .content:has(.document-review) { width: 100%; padding: clamp(.85rem, 2.5vw, 2rem); }
 .document-review header { gap: .55rem; }
+.word-editor-screen { min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.word-editor { min-width: 0; height: max(34rem, 78dvh); overflow: hidden; }
+.word-editor [data-emblem-label], .legacy-emblem { container-type: inline-size; }
+.word-editor [data-emblem-label]:not([data-docx-textbox-active="true"]) > .docx-drawing-textbox-content {
+  opacity: 0;
+}
+.word-editor [data-emblem-label]:is(:not([data-docx-textbox-active="true"]), [data-emblem-from-model])::after,
+.legacy-emblem > span {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  white-space: nowrap;
+  line-height: 1;
+  pointer-events: none;
+}
+.word-editor [data-emblem-label]:is(:not([data-docx-textbox-active="true"]), [data-emblem-from-model])::after {
+  content: attr(data-emblem-label) / "";
+  font-family: var(--emblem-font);
+  font-size: min(var(--emblem-font-size), 14cqw);
+  color: var(--emblem-color);
+}
+.legacy-emblem {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  border: 1px solid #000;
+  border-radius: 50%;
+  color: #000;
+  font-family: "Times New Roman", serif;
+}
+.legacy-emblem > span { font-size: min(11pt, 14cqw); }
 .review-views .btn[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: white; }
 .review-previews { display: grid; grid-template-columns: minmax(0, 1fr); gap: .85rem; }
 .review-previews[data-view=compare] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .review-pane { min-width: 0; padding: 0; }
 .review-pane h2 { padding: .8rem 1rem 0; }
+.review-preview-panel, .highlight-controls { min-width: 0; }
+.highlight-workbench { display: grid; gap: .85rem; align-items: start; }
+.highlight-controls label, .highlight-controls select { max-width: 100%; min-width: 0; }
+@media (min-width: 1100px) {
+  .highlight-workbench { grid-template-columns: minmax(15rem, 19rem) minmax(0, 1fr); }
+  .highlight-controls { position: sticky; top: 1rem; }
+}
 .preview-empty { justify-items: start; padding: 1rem; }
 .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: .8rem; }
 .metrics p { font-size: 1.65rem; font-weight: 650; }

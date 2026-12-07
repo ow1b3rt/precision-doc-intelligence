@@ -47,3 +47,6 @@ For HTTPS deployment, adapt `infrastructure/nginx/documents.conf` to the public 
 For backup, quiesce writes and workers, take a PostgreSQL dump and a private storage volume snapshot from the same maintenance window, and encrypt both before moving them off host. Restore to a separate deployment first. Apply Alembic, inspect the restored database, confirm each storage directory is present, then verify that a user can open an authorized synthetic artifact. Secure any copies and logs using the same access policy as the private volume.
 
 `docker compose exec api python -m scripts.prune_storage` reports workspaces past `DELETED_PERSON_RETENTION_DAYS` and unreferenced artifacts older than 24 hours. Run it with `--apply` in a maintenance window to physically remove those records and artifacts. Workspaces with unfinished jobs are skipped during removal.
+## Full DOCX editor
+
+**Full edit** runs in the browser with assets served by the existing web app. Rebuild the web image as part of the normal deployment. The editor downloads and saves DOCX files through the authenticated versioned API. Its WebAssembly font engine is allowed on the full-edit route. LibreOffice still generates saved PDF previews through the existing worker.

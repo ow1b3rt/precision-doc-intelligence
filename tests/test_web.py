@@ -14,6 +14,8 @@ os.environ.setdefault("DATABASE_URL", "sqlite://")
 
 import pymupdf
 from docx import Document as Word
+from docx.enum.text import WD_COLOR_INDEX
+from docx.oxml import parse_xml
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.pool import StaticPool
@@ -759,6 +761,62 @@ class WebTests(unittest.TestCase):
                         json={"status": "CONFIRMED", "value": "Newer Synthetic Reading"}).raise_for_status()
         self.assertEqual(self.alice.post(confirm).status_code, 409)
         self.assertEqual(self.alice.get(f"/api/v1/translations/{base['id']}/download").status_code, 200)
+
+    def test_highlight_preview_and_save_keep_other_highlights_and_compatibility_copy(self):
+        _, source = self.confirmed_document()
+        endpoint = f"/api/v1/documents/{source['id']}/corrected-translation"
+        word = Word()
+        word.add_paragraph("Synthetic form")
+        content = """<w:txbxContent><w:p><w:r><w:t>Name: </w:t></w:r>
+            <w:r><w:rPr><w:highlight w:val="yellow"/><w:b/></w:rPr><w:t>Synthetic</w:t></w:r>
+            <w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr>
+            <w:t xml:space="preserve"> Example</w:t></w:r></w:p></w:txbxContent>"""
+        word.add_paragraph().add_run()._r.append(parse_xml(f"""
+            <mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+                xmlns:v="urn:schemas-microsoft-com:vml">
+                <mc:Choice Requires="wps"><wps:txbx>{content}</wps:txbx></mc:Choice>
+                <mc:Fallback><w:pict><v:rect><v:textbox>{content}</v:textbox></v:rect></w:pict></mc:Fallback>
+            </mc:AlternateContent>"""))
+        word.sections[0].footer.paragraphs[0].add_run("Synthetic footer").font.highlight_color = WD_COLOR_INDEX.YELLOW
+        stream = io.BytesIO()
+        word.save(stream)
+        base = self.alice.post(endpoint, files={"file": ("draft.docx", stream.getvalue())}).json()
+        review = f"/api/v1/translations/{base['id']}/highlights"
+        marks = self.alice.get(review).json()
+        self.assertEqual([mark["text"] for mark in marks], ["Synthetic Example", "Synthetic footer"])
+        edits = {"edits": [{"id": marks[0]["id"], "text": "Confirmed Example", "confirmed": True}]}
+        self.assertEqual(self.bob.get(review).status_code, 404)
+        self.assertEqual(self.bob.post(review + "/preview", json=edits).status_code, 404)
+        self.assertEqual(self.bob.post(review, json=edits).status_code, 404)
+        self.assertEqual(self.alice.post(review, json={"edits": [edits["edits"][0]] * 2}).status_code, 422)
+        with patch.object(worker, "render_word_pdf", return_value=b"%PDF-synthetic") as render:
+            response = self.alice.post(review + "/preview", json=edits)
+            self.assertEqual(response.headers["content-type"], "application/pdf")
+            candidate = Word(io.BytesIO(render.call_args.args[0]))
+            paragraphs = candidate.element.body.xpath(".//w:txbxContent/w:p")
+            self.assertEqual(["".join(p.xpath(".//w:t/text()")) for p in paragraphs],
+                             ["Name: Confirmed Example"] * 2)
+            self.assertTrue(all(p.xpath(".//w:b") and not p.xpath(".//w:highlight") for p in paragraphs))
+        self.assertEqual(self.alice.get(review).json(), marks)
+        saved = self.alice.post(review, json=edits)
+        self.assertEqual(saved.status_code, 201, saved.text)
+        new_id = saved.json()["id"]
+        self.assertEqual(self.alice.post(review, json=edits).json()["id"], new_id)
+        remaining = self.alice.get(f"/api/v1/translations/{new_id}/highlights").json()
+        self.assertEqual([mark["text"] for mark in remaining], ["Synthetic footer"])
+        versions = f"/api/v1/documents/{source['id']}/translations"
+        self.assertEqual(self.bob.get(versions).status_code, 404)
+        newest = self.alice.get(versions).json()[0]
+        self.assertEqual((newest["id"], newest["preview_pending"], newest["has_preview"]), (new_id, True, False))
+        with main.Session() as db:
+            jobs = db.scalars(select(Job).where(Job.document_id == UUID(source["id"]), Job.job_type == "preview"))
+            preview_job = next(job.id for job in jobs if job.payload.get("translation_id") == new_id)
+        with patch.object(worker, "render_word_pdf", return_value=b"%PDF-synthetic"):
+            worker.process(str(preview_job))
+        newest = self.alice.get(versions).json()[0]
+        self.assertEqual((newest["id"], newest["preview_pending"], newest["has_preview"]), (new_id, False, True))
 
     def test_identification_keeps_pages_and_dispatch_recovers(self):
         from datetime import timedelta
