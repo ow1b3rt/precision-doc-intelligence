@@ -162,7 +162,10 @@ def login(body: Login, request: Request, response: Response, db=db_dep):
 
 @api.post("/auth/logout")
 def logout(request: Request, response: Response, user=auth_dep, db=db_dep):
-    session, _ = find_session(db, request.cookies.get(COOKIE))
+    current = find_session(db, request.cookies.get(COOKIE))
+    if current is None:
+        raise HTTPException(401, "Sign in required")
+    session, _ = current
     session.revoked_at = now()
     db.commit()
     for name in (COOKIE, CSRF_COOKIE):
