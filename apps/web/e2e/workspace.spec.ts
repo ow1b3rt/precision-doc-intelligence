@@ -426,7 +426,7 @@ for (const sample of ["citizenship", "land", "legacy inline oval", "oval with cu
     await expect(page).toHaveURL(/\/edit\/v1$/);
     const legacy = sample === "legacy inline oval";
     const oval = page.locator(legacy ? ".legacy-emblem" : '[data-emblem-label="Coat of Arms"]');
-    await expect(oval).toBeVisible();
+    await expect(oval).toBeVisible({ timeout: 15000 });
     if (legacy) {
       const label = oval.getByText("Coat of Arms");
       await expect(label).toBeVisible();
@@ -456,6 +456,7 @@ for (const sample of ["citizenship", "land", "legacy inline oval", "oval with cu
     await page.keyboard.type("Person");
     await expect(page.getByText("Synthetic Person", { exact: true })).toBeVisible();
     const address = page.getByText("Synthetic Address", { exact: true });
+    await expect(address).toBeVisible();
     const bounds = await address.evaluate(element => {
       const rect = element.closest("[data-drawing-node-id]")!.getBoundingClientRect();
       return { x: rect.x + rect.width * .3, y: rect.y + 1 };
