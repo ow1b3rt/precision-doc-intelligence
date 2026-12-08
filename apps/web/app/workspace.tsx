@@ -2,7 +2,7 @@
 
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { Bell, ClipboardList, Columns2, FileStack, FolderOpen, LayoutDashboard, LogOut, Maximize, Plus, Settings as SettingsIcon, UploadCloud, UserRound, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Bell, ClipboardList, Columns2, FileStack, FolderOpen, LayoutDashboard, LogOut, Maximize, Menu, Plus, Settings as SettingsIcon, UploadCloud, UserRound, X } from "lucide-react";
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
@@ -11,14 +11,13 @@ import { useForm } from "react-hook-form";
 import { z } from "zod";
 import { API, csrf, displayDate, request, upload, type CorrectionReview, type DocumentRow, type Job, type Notice, type Original, type Person, type Profile, type ProfileFact, type SourcePage, type UploadResult, type Version } from "./client";
 import { Pdf } from "./pdf";
-import { Button } from "./ui";
+import { Brand, Button, PageHeader, StatusBadge } from "./ui";
 
 const WordEditor = dynamic(() => import("./word-editor").then(module => module.WordEditor), {
   ssr: false,
   loading: () => <p role="status">Opening editor…</p>,
 });
 
-type User = { username: string; display_name: string; role: string };
 const loginSchema = z.object({ username: z.string().min(1).max(80), password: z.string().min(1).max(256) });
 const nameSchema = z.string().trim().min(1).max(160);
 const label = (value: string) => value.replaceAll("_", " ").toLowerCase();
@@ -27,14 +26,20 @@ const verificationMethods = { full: "Full verification", targeted: "Targeted num
 const pendingTranslation = (value?: string) => ["QUEUED", "RUNNING", "RETRY_SCHEDULED", "CANCEL_REQUESTED"].includes(value ?? "");
 const message = (error: unknown) => error instanceof Error ? error.message : "The request could not be completed.";
 
-function useData<T>(path: string, refresh?: number) {
-  return useQuery({ queryKey: [path], queryFn: () => request<T>(path), refetchInterval: refresh });
+function useData<T>(path: string, refresh?: number, enabled = true) {
+  return useQuery({ queryKey: [path], queryFn: () => request<T>(path), refetchInterval: refresh, enabled });
 }
 
-function State({ query, empty, children }: { query: { isPending: boolean; error: Error | null; refetch: () => unknown }; empty?: boolean; children: ReactNode }) {
-  if (query.isPending) return <p role="status" className="panel">Loading…</p>;
+function State({ query, empty, emptyTitle = "Nothing to display yet", emptyDescription, children }: {
+  query: { isPending: boolean; error: Error | null; refetch: () => unknown };
+  empty?: boolean; emptyTitle?: string; emptyDescription?: string; children: ReactNode;
+}) {
+  if (query.isPending) return <p role="status" className="panel loading-state">Loading…</p>;
   if (query.error) return <div className="panel stack"><p role="alert" className="error">{query.error.message}</p><div><Button onClick={() => void query.refetch()}>Retry</Button></div></div>;
-  if (empty) return <p className="panel muted">Nothing to display yet.</p>;
+  if (empty) return <div className="panel empty-state">
+    <FolderOpen size={22} aria-hidden="true" /><strong>{emptyTitle}</strong>
+    {emptyDescription && <p className="muted">{emptyDescription}</p>}
+  </div>;
   return children;
 }
 
@@ -49,7 +54,7 @@ function useAction() {
     catch (cause) { setError(message(cause)); }
     finally { setBusy(false); }
   }
-  return { run, busy, status: <>{error && <p className="error" role="alert">{error}</p>}{feedback && <p role="status">{feedback}</p>}</> };
+  return { run, busy, status: <>{error && <p className="error" role="alert">{error}</p>}{feedback && <p className="success" role="status">{feedback}</p>}</> };
 }
 
 function Login() {
@@ -57,29 +62,80 @@ function Login() {
   const form = useForm<z.infer<typeof loginSchema>>({ resolver: zodResolver(loginSchema) });
   const [error, setError] = useState("");
   const [visible, setVisible] = useState(false);
-  return <main className="login"><section className="panel stack">
-    <div className="brand"><FileStack size={22} className="brand-icon" /> Nepali Document Intelligence</div>
-    <div><h1>Sign in</h1><p className="muted">Access your private document workspace.</p></div>
+  return <main className="login">
+    <div className="login-brand">
+      <Brand />
+      <div className="document-art" aria-hidden="true">
+        <div className="art-sheet art-sheet-back" />
+        <div className="art-sheet art-sheet-front"><FileStack size={42} strokeWidth={1.4} /><i /><i /><i /><i /></div>
+      </div>
+    </div>
+    <section className="login-content"><div className="login-form stack">
+    <PageHeader title="Sign in" description="Access your private document workspace." />
     <form className="stack" onSubmit={form.handleSubmit(async values => {
       setError("");
       try { await request("/auth/login", "POST", values); router.replace("/"); router.refresh(); }
       catch (cause) { setError(message(cause)); }
     })}>
       <label>Username<input autoComplete="username" required {...form.register("username")} /></label>
-      <label>Password<input type={visible ? "text" : "password"} autoComplete="current-password" required {...form.register("password")} /></label>
-      <div><Button type="button" variant="ghost" aria-pressed={visible} onClick={() => setVisible(!visible)}>{visible ? "Hide password" : "Show password"}</Button></div>
+      <div className="password-field">
+        <label htmlFor="password">Password</label>
+        <Button type="button" variant="ghost" onClick={() => setVisible(!visible)}>{visible ? "Hide password" : "Show password"}</Button>
+        <input id="password" type={visible ? "text" : "password"} autoComplete="current-password" required {...form.register("password")} />
+      </div>
       {(error || Object.keys(form.formState.errors).length > 0) && <p role="alert" className="error">{error || "Enter a valid username and password."}</p>}
-      <Button variant="primary" disabled={form.formState.isSubmitting}>Sign in</Button>
+      <Button variant="primary" disabled={form.formState.isSubmitting}>{form.formState.isSubmitting ? "Signing in…" : "Sign in"}<ArrowRight size={17} aria-hidden="true" /></Button>
     </form>
-  </section></main>;
+  </div></section></main>;
 }
 
 function Modal({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => { dialog.current?.showModal(); }, []);
-  return <dialog ref={dialog} aria-label={title} onCancel={event => { event.preventDefault(); close(); }}>
-    <div className="stack"><div className="row between"><h2>{title}</h2><Button variant="ghost" aria-label="Close" onClick={close}><X size={18} /></Button></div>{children}</div>
+  function dismiss() {
+    dialog.current?.close();
+    close();
+  }
+  return <dialog ref={dialog} aria-label={title} onCancel={event => { event.preventDefault(); dismiss(); }}>
+    <header className="dialog-heading row between"><h2>{title}</h2><Button variant="ghost" aria-label="Close" onClick={dismiss}><X size={18} /></Button></header>
+    <div className="dialog-content stack">{children}</div>
   </dialog>;
+}
+
+type DashboardStats = {
+  people: number; documents: number; queued: number; running: number; translations: number;
+  failed: number; awaiting_review: number; input_tokens: number; output_tokens: number;
+};
+
+const formatCount = (count?: number) => count?.toLocaleString() ?? "—";
+
+function DashboardOverview({ stats }: { stats: DashboardStats }) {
+  return <div className="metrics" aria-label="Workspace totals">
+    {([
+      ["People", stats.people, UserRound],
+      ["Documents", stats.documents, FileStack],
+      ["Translation versions", stats.translations, Columns2],
+      ["Grouping reviews", stats.awaiting_review, ClipboardList],
+    ] as const).map(([name, count, Icon]) => <div key={name} className="panel metric">
+      <Icon size={19} aria-hidden="true" /><div><p className="metric-count">{formatCount(count)}</p><p className="muted">{name}</p></div>
+    </div>)}
+  </div>;
+}
+
+function DashboardActivity({ stats }: { stats: DashboardStats }) {
+  const { queued, running, failed, input_tokens, output_tokens } = stats;
+  return <div className="stack dashboard-side">
+    <section className="panel stack dashboard-detail">
+      <div className="row between"><h2>Processing</h2><Link className="text-link" href="/queue">View queue <ArrowRight size={15} aria-hidden="true" /></Link></div>
+      <dl>{([["Queued", queued], ["Running", running], ["Failed", failed]] as const).map(([name, count]) =>
+        <div className="row between" key={name}><dt>{name}</dt><dd>{formatCount(count)}</dd></div>)}</dl>
+    </section>
+    <section className="panel stack dashboard-detail">
+      <div className="row between"><h2>Token usage</h2><Link className="text-link" href="/usage">View usage <ArrowRight size={15} aria-hidden="true" /></Link></div>
+      <dl>{([["Input", input_tokens], ["Output", output_tokens]] as const).map(([name, count]) =>
+        <div className="row between" key={name}><dt>{name}</dt><dd>{formatCount(count)}</dd></div>)}</dl>
+    </section>
+  </div>;
 }
 
 function People({ dashboard }: { dashboard: boolean }) {
@@ -90,34 +146,45 @@ function People({ dashboard }: { dashboard: boolean }) {
   const filters = new URLSearchParams({ search, sort, offset: String(offset) });
   if (archived) filters.set("archived", archived);
   const people = useData<Person[]>("/people?" + filters);
-  const stats = useData<{ people: number; documents: number; queued: number; running: number; translations: number; failed: number; awaiting_review: number; input_tokens: number; output_tokens: number }>("/dashboard", 4500);
+  const stats = useData<DashboardStats>("/dashboard", 4500, dashboard);
   const action = useAction();
   const router = useRouter();
   const [creating, setCreating] = useState(false);
-  return <div className="stack">
-    <div className="row between"><div><h1>{dashboard ? "Dashboard" : "People"}</h1><p className="muted">Manage translation workspaces and track document processing.</p></div>
-      <Button variant="primary" onClick={() => setCreating(true)}><Plus size={18} /> New person</Button></div>
-    {dashboard && <State query={stats}><div className="metrics">
-      {[["People", stats.data?.people], ["Documents", stats.data?.documents], ["Queued jobs", stats.data?.queued],
-        ["Running jobs", stats.data?.running], ["Translation versions", stats.data?.translations],
-        ["Failed jobs", stats.data?.failed], ["Grouping reviews", stats.data?.awaiting_review],
-        ["Input tokens", stats.data?.input_tokens], ["Output tokens", stats.data?.output_tokens]].map(([name, count]) =>
-          <div key={name} className="panel"><h2>{name}</h2><p>{count ?? "—"}</p></div>)}
-    </div></State>}
-    {dashboard ? <h2>Recent people</h2> : <div className="row">
-      <label>Search people<input value={search} onChange={event => { setSearch(event.target.value); setOffset(0); }} maxLength={160} /></label>
+  const filtered = !!(search || archived);
+  return <div className="stack page-stack">
+    <PageHeader title={dashboard ? "Dashboard" : "People"} description={dashboard ? "At a glance across your document workspaces." : "Find and manage individual document workspaces."}>
+      <Button variant="primary" onClick={() => setCreating(true)}><Plus size={18} aria-hidden="true" /> New person</Button>
+    </PageHeader>
+    {dashboard && <State query={stats}>{stats.data && <DashboardOverview stats={stats.data} />}</State>}
+    {!dashboard && <div className="panel filters" role="group" aria-label="People filters">
+      <label className="search-field">Search people<input placeholder="Search by name or reference" value={search} onChange={event => { setSearch(event.target.value); setOffset(0); }} maxLength={160} /></label>
       <label>Sort<select value={sort} onChange={event => { setSort(event.target.value); setOffset(0); }}>
         <option value="recent">Recently updated</option><option value="name">Name</option></select></label>
       <label>Workspace status<select value={archived} onChange={event => { setArchived(event.target.value); setOffset(0); }}>
         <option value="">All workspaces</option><option value="false">Active</option><option value="true">Archived</option></select></label>
     </div>}
-    <State query={people} empty={!people.data?.length}>
-      <div className="panel table-wrap"><table><thead><tr><th>Person</th><th>Reference</th><th>Updated</th><th>Status</th></tr></thead>
-        <tbody>{people.data?.slice(0, dashboard ? 5 : 100).map(person => <tr key={person.id}><td><Link href={`/people/${person.id}`}>{person.full_name}</Link></td>
-          <td>{person.reference_code || "—"}</td><td>{displayDate(person.updated_at ?? person.created_at)}</td><td><span className="pill">{person.archived_at ? "Archived" : "Active"}</span></td></tr>)}</tbody>
-      </table></div>
-    </State>
-    {!dashboard && <div className="row"><Button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 100))}>Previous page</Button>
+    <div className={dashboard ? "dashboard-grid" : undefined}>
+      <section className="stack directory" aria-label={dashboard ? "Recent people" : "People directory"}>
+        {dashboard && <div className="row between"><h2>Recent people</h2><Link className="text-link" href="/people">View all people <ArrowRight size={15} aria-hidden="true" /></Link></div>}
+        <State query={people} empty={!people.data?.length}
+          emptyTitle={filtered ? "No matching people" : "No people yet"}
+          emptyDescription={filtered ? "Try a different search or workspace status." : "Create a person to start organizing their documents."}>
+          <div className="panel people-list"><ul>
+            {people.data?.slice(0, dashboard ? 5 : 100).map(person => <li key={person.id}>
+              <Link className="person-link" href={`/people/${person.id}`}>
+                <span className="person-icon"><UserRound size={19} aria-hidden="true" /></span>
+                <span className="person-details"><strong>{person.full_name}</strong>
+                  <span className="muted">{[person.reference_code, `Updated ${displayDate(person.updated_at ?? person.created_at)}`].filter(Boolean).join(" · ")}</span></span>
+                <StatusBadge value={person.archived_at ? "archived" : "active"}>{person.archived_at ? "Archived" : "Active"}</StatusBadge>
+                <ArrowRight className="person-arrow" size={17} aria-hidden="true" />
+              </Link>
+            </li>)}
+          </ul></div>
+        </State>
+      </section>
+      {dashboard && stats.data && <DashboardActivity stats={stats.data} />}
+    </div>
+    {!dashboard && (offset > 0 || people.data?.length === 100) && <div className="row"><Button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 100))}>Previous page</Button>
       <Button disabled={people.data?.length !== 100} onClick={() => setOffset(offset + 100)}>Next page</Button></div>}
     {creating && <Modal title="New person" close={() => setCreating(false)}>
       <form className="stack" onSubmit={event => {
@@ -176,11 +243,13 @@ function UploadModal({ id, close }: { id: string; close: () => void }) {
     }, "Upload processed. New files are queued for identification.");
   }
   return <Modal title="Upload documents" close={close}><form className="stack" onSubmit={submit}>
-    <label className="panel" onDragOver={event => event.preventDefault()} onDrop={event => {
-      event.preventDefault(); setFiles(previous => [...previous, ...Array.from(event.dataTransfer.files)].slice(0, 10));
-    }}><span>Drop files here or select files</span><input name="local" type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.webp,.tif,.tiff"
+    <label className="dropzone" onDragOver={event => event.preventDefault()} onDrop={event => {
+      event.preventDefault(); if (!action.busy) setFiles(previous => [...previous, ...Array.from(event.dataTransfer.files)].slice(0, 10));
+    }}><UploadCloud size={25} aria-hidden="true" /><strong>Drop files here or select files</strong>
+      <span className="muted">PDF or image files · Up to 10 at a time</span>
+      <input name="local" type="file" multiple disabled={action.busy} accept=".pdf,.jpg,.jpeg,.png,.webp,.tif,.tiff"
       onChange={event => setFiles(previous => [...previous, ...Array.from(event.target.files ?? [])].slice(0, 10))} /></label>
-    {files.map((file, index) => <div className="row between" key={`${file.name}-${index}`}>
+    {files.map((file, index) => <div className="file-row row between" key={`${file.name}-${index}`}>
       <span>{file.name}</span>
       {progress[index] !== undefined && <progress aria-label={`Upload progress for ${file.name}`} value={progress[index]} max={1} />}
       <Button type="button" disabled={action.busy} onClick={() => {
@@ -193,7 +262,7 @@ function UploadModal({ id, close }: { id: string; close: () => void }) {
       defaultChecked={settings.data?.verification_default ?? false} /> Verify translations</label>
     <label className="row"><input name="reprocess" type="checkbox" /> Reprocess files already in this workspace</label>
     {duplicates && <p>Already uploaded: {duplicates}</p>}{action.status}
-    <Button variant="primary" disabled={!files.length || action.busy}>Upload {files.length || ""} files</Button>
+    <Button variant="primary" aria-busy={action.busy} disabled={!files.length || action.busy}>{action.busy ? "Uploading…" : files.length ? `Upload ${files.length} files` : "Upload files"}</Button>
   </form></Modal>;
 }
 
@@ -233,7 +302,7 @@ function GroupModal({ person, originals, documents, close }: { person: string; o
     </div>
     <label>Document title<input value={groups[active].title} maxLength={160} onChange={event => change(active, { title: event.target.value })} /></label>
     <label>Document type<input value={groups[active].document_type} maxLength={80} onChange={event => change(active, { document_type: event.target.value })} /></label>
-    <div className="row">{all.map(({ item, number }) => {
+    <div className="group-pages">{all.map(({ item, number }) => {
       const page: SourcePage = [item.id, number];
       const assigned = groups.findIndex(group => group.pages.some(value => same(value, page)));
       return <label key={`${item.id}-${number}`}><img className="thumb" alt={`${item.original_filename}, page ${number}`}
@@ -245,7 +314,7 @@ function GroupModal({ person, originals, documents, close }: { person: string; o
           ] })));
         }} /> Page {number}{assigned >= 0 ? ` · Group ${assigned + 1}` : ""}</span></label>;
     })}</div>
-    <ol>{groups[active].pages.map((page, index, pages) => <li className="row" key={page.join("-")}>
+    <ol className="stack">{groups[active].pages.map((page, index, pages) => <li className="row" key={page.join("-")}>
       <span>{index + 1}. {originals.find(item => item.id === page[0])?.original_filename}, page {page[1]}</span>
       <Button aria-label={`Move page ${index + 1} up`} disabled={index === 0} onClick={() => {
         const swapped = [...pages]; [swapped[index - 1], swapped[index]] = [swapped[index], swapped[index - 1]]; change(active, { pages: swapped });
@@ -299,7 +368,7 @@ function Queue({ person }: { person?: string }) {
   const query = useData<Job[]>("/jobs?" + search, 4000);
   const action = useAction();
   const rows = query.data?.filter(row => (!kind || row.job_type === kind) && (!_date || row.created_at.slice(0, 10) === _date));
-  return <div className="stack"><div className="row">
+  return <div className="stack"><div className="panel filters" role="group" aria-label="Job filters">
     {!person && <label>Person<select value={selectedPerson} onChange={event => setSelectedPerson(event.target.value)}>
       <option value="">All people</option>{people.data?.map(row => <option key={row.id} value={row.id}>{row.full_name}</option>)}
     </select></label>}
@@ -310,11 +379,12 @@ function Queue({ person }: { person?: string }) {
       <option value="">All types</option>{["segmentation", "translation", "profile", "preview", "export"].map(value => <option key={value}>{value}</option>)}
     </select></label><label>Date<input type="date" value={_date} onChange={event => setDate(event.target.value)} /></label>
   </div>{action.status}
-    <State query={query} empty={!rows?.length}><div className="panel table-wrap">
+    <State query={query} empty={!rows?.length} emptyTitle="No matching jobs" emptyDescription="Jobs appear here when documents are processed or exports are requested.">
+      <div className="panel table-wrap" tabIndex={0} role="region" aria-label="Processing jobs">
       <table><thead><tr><th>Job</th><th>Status</th><th>Stage</th><th>Attempts</th><th>Created</th><th>Actions</th></tr></thead>
         <tbody>{rows?.map(row => <tr key={row.id}><td><Link href={`/people/${row.person_id}`}>{row.job_type}</Link>
           <small className="muted">{people.data?.find(person => person.id === row.person_id)?.full_name}</small></td>
-          <td><span className="pill">{label(row.status)}</span></td><td>{label(row.current_stage)}</td><td>{row.attempt_count}</td><td>{displayDate(row.created_at)}</td>
+          <td><StatusBadge value={row.status}>{label(row.status)}</StatusBadge></td><td>{label(row.current_stage)}</td><td>{row.attempt_count}</td><td>{displayDate(row.created_at)}</td>
           <td><div className="row">{["FAILED", "CANCELLED"].includes(row.status) && <Button disabled={action.busy}
             onClick={() => void action.run(() => request(`/jobs/${row.id}/retry`, "POST"), "Retry queued.")}>Retry</Button>}
             {["RUNNING", "QUEUED", "RETRY_SCHEDULED"].includes(row.status) && <Button disabled={action.busy}
@@ -340,19 +410,22 @@ function ReviewScreen({ person, id, initialVersion = "" }: { person: string; id:
   const [selected, setSelected] = useState(initialVersion);
   const version = versions.data?.find(row => row.id === selected) ?? versions.data?.[0];
   const action = useAction();
-  return <div className="stack document-review">
-    <header className="stack"><Link href={`/people/${person}`}>← Workspace</Link><h1>Document review</h1></header>
+  return <div className="stack page-stack document-review">
+    <Link className="text-link back-link" href={`/people/${person}`}><ArrowLeft size={15} aria-hidden="true" /> Workspace</Link>
+    <PageHeader title="Document review" description="Compare the source and translation, then record your review." />
     <State query={versions}>
-      {version && <div className="panel row between">
+      {version && <div className="panel review-toolbar">
         <label>Translation version<select value={version.id} onChange={event => setSelected(event.target.value)}>
           {versions.data?.map(row => <option key={row.id} value={row.id}>Version {row.version} · source revision {row.source_revision}</option>)}
         </select></label>{version.verification_method && <span>{verificationMethods[version.verification_method]}</span>}
         {version.layout_status && <span className="pill">{version.layout_status === "APPLIED" ? `Template v${version.layout_version} applied` : "Template layout needs review"}</span>}
         {version.layout_candidate_status && <span className="pill">Layout v{version.layout_version} {version.layout_candidate_status === "APPROVED" ? "ready for reuse" : "saved for review"}</span>}
         {!!version.profile_conflicts && <Link href={`/people/${person}/knowledge-base`}>Review profile evidence</Link>}
-        <Button asChild><Link href={`/people/${person}/review/${id}/highlights/${version.id}`}>Review highlights</Link></Button>
-        <Button asChild><a href={`/people/${person}/review/${id}/edit/${version.id}`}>Full edit</a></Button>
-        <Button asChild><a href={`${API}/translations/${version.id}/download`}>Download DOCX</a></Button>
+        <div className="row review-actions">
+          <Button asChild><Link href={`/people/${person}/review/${id}/highlights/${version.id}`}>Review highlights</Link></Button>
+          <Button asChild><a href={`/people/${person}/review/${id}/edit/${version.id}`}>Full edit</a></Button>
+          <Button asChild variant="primary"><a href={`${API}/translations/${version.id}/download`}>Download DOCX</a></Button>
+        </div>
       </div>}
       <ReviewPreviews documentId={id} version={version} />
       {action.status}
@@ -438,11 +511,9 @@ function HighlightReviewScreen({ person, id, versionId }: { person: string; id: 
   const [saved, setSaved] = useState<Version>();
   const version = versions.data?.find(row => row.id === versionId) ?? (saved?.id === versionId ? saved : undefined);
   const review = `/people/${person}/review/${id}`;
-  return <div className="stack document-review">
-    <header className="stack">
-      <Link href={`${review}/${versionId}`}>← Document review</Link>
-      <div className="row between"><h1>Review highlights</h1>{version && <span>Version {version.version}</span>}</div>
-    </header>
+  return <div className="stack page-stack document-review">
+    <Link className="text-link back-link" href={`${review}/${versionId}`}><ArrowLeft size={15} aria-hidden="true" /> Document review</Link>
+    <PageHeader title="Review highlights">{version && <span className="pill">Version {version.version}</span>}</PageHeader>
     <State query={versions}>
       {version ? <div className="highlight-workbench">
         <HighlightReview key={version.id} version={version} onPreview={setDraft}
@@ -680,55 +751,58 @@ function PersonWorkspace({ id, initialTab = "Documents" }: { id: string; initial
       return result;
     }, result => result.jobs.length ? "Grouping confirmed. Translation queued." : "Grouping confirmed.");
   }
-  return <State query={person}>{person.data && <div className="stack">
-    <Link href="/people">← People</Link>
-    <div className="row between"><div><h1>{person.data.full_name}</h1><p className="muted">
-      {[person.data.reference_code, `Created ${displayDate(person.data.created_at)}`].filter(Boolean).join(" · ")}</p></div>
-      <div className="row"><Button onClick={() => setModal("edit")}>Edit person</Button><Button variant="primary" disabled={!!person.data.archived_at}
-        onClick={() => setModal("upload")}><UploadCloud size={18} /> Upload files</Button></div></div>
-    <div className="row tabs" aria-label="Workspace sections">{["Documents", "Knowledge base", "Original uploads", "Translation history", "Activity"].map(name =>
+  return <State query={person}>{person.data && <div className="stack page-stack">
+    <Link className="text-link back-link" href="/people"><ArrowLeft size={15} aria-hidden="true" /> People</Link>
+    <PageHeader title={person.data.full_name} description={[person.data.reference_code, `Created ${displayDate(person.data.created_at)}`].filter(Boolean).join(" · ")}>
+      {person.data.archived_at && <StatusBadge value="archived">Archived</StatusBadge>}
+      <Button onClick={() => setModal("edit")}>Edit person</Button>
+      <Button variant="primary" disabled={!!person.data.archived_at}
+        onClick={() => setModal("upload")}><UploadCloud size={18} aria-hidden="true" /> Upload files</Button>
+    </PageHeader>
+    <div className="tabs" role="group" aria-label="Workspace sections">{["Documents", "Knowledge base", "Original uploads", "Translation history", "Activity"].map(name =>
       <Button key={name} variant="ghost" aria-pressed={name === tab} onClick={() => setTab(name)}>{name}</Button>)}</div>
     {action.status}{inspection.length === 0 && groupingAction.status}
     {tab === "Documents" && <>
-      <div className="row between"><span className="muted">{documents.data?.length ?? 0} documents</span><div className="row">
+      <div className="row between document-toolbar"><h2>Documents <span className="pill">{documents.data?.length ?? 0}</span></h2><div className="row">
         <label className="row"><input type="checkbox" checked={verify} onChange={event => setVerify(event.target.checked)} /> Verify translation</label>
         <Button onClick={() => setModal("group")} disabled={!originals.data?.length || !!person.data.archived_at}>Edit grouping</Button>
         {selectedForReview.length > 0 && <Button disabled={groupingAction.busy || !!person.data.archived_at || selectedForReview.length !== selection.length}
           onClick={() => setInspection(selectedForReview)}>Confirm &amp; Translate selected</Button>}
         <Button disabled={action.busy} onClick={() => void action.run(() =>
           request(`/people/${id}/export`, "POST", { documents: selection.length ? selection : null }), "ZIP export queued. Follow it in Activity.")}>{selection.length ? "Export selected" : "Export all"}</Button></div></div>
-      <State query={documents} empty={!documents.data?.length}><div className="panel table-wrap"><table>
-        <thead><tr><th>Select</th><th>Document</th><th>Original</th><th>Pages</th><th>Grouping</th><th>Translation</th><th>Human review</th><th>Actions</th></tr></thead>
-        <tbody>{documents.data?.map(row => <tr key={row.id}>
+      <State query={documents} empty={!documents.data?.length} emptyTitle="No documents yet" emptyDescription="Upload files to identify, group, and translate source pages.">
+        <div className="panel table-wrap document-table" tabIndex={0} role="region" aria-label="Documents table"><table role="table">
+        <thead role="rowgroup"><tr role="row"><th scope="col"><span className="sr-only">Select</span></th><th scope="col">Document</th><th scope="col">Original</th><th scope="col">Grouping</th><th scope="col">Translation</th><th scope="col">Human review</th><th scope="col">Actions</th></tr></thead>
+        <tbody role="rowgroup">{documents.data?.map(row => <tr key={row.id} role="row">
           <td><input type="checkbox" aria-label={`Select ${row.title}`} checked={selection.includes(row.id)} onChange={event =>
             setSelection(event.target.checked ? [...selection, row.id] : selection.filter(value => value !== row.id))} /></td>
           <td><strong>{row.title}</strong><small className="muted">{row.document_type}</small>{row.created_at && <small className="muted">{displayDate(row.created_at)}</small>}</td>
-          <td>{[...new Set(row.pages.map(page => page[0]))].map(uploadId => <div key={uploadId}><a href={`${API}/uploads/${uploadId}/download`}>
-            {originals.data?.find(item => item.id === uploadId)?.original_filename ?? "Original"}</a></div>)}</td><td>{row.pages.length}</td>
-          <td><span className="pill">{groupingLabel(row.grouping_status)}</span>{row.archived_at && <small>Archived</small>}</td>
-          <td><span className="pill">{row.processing ? label(row.processing) : row.latest ? "available" : "not queued"}</span>
+          <td><span className="cell-label" aria-hidden="true">Original</span>{[...new Set(row.pages.map(page => page[0]))].map(uploadId => <div key={uploadId}><a href={`${API}/uploads/${uploadId}/download`}>
+            {originals.data?.find(item => item.id === uploadId)?.original_filename ?? "Original"}</a></div>)}<small className="muted">{row.pages.length} {row.pages.length === 1 ? "page" : "pages"}</small></td>
+          <td><span className="cell-label" aria-hidden="true">Grouping</span><StatusBadge value={row.grouping_status}>{groupingLabel(row.grouping_status)}</StatusBadge>{row.archived_at && <small>Archived</small>}</td>
+          <td><span className="cell-label" aria-hidden="true">Translation</span><StatusBadge value={row.processing ?? (row.latest ? "available" : "")}>{row.processing ? label(row.processing) : row.latest ? "available" : "not queued"}</StatusBadge>
             {row.latest && <small><a href={`${API}/translations/${row.latest.id}/download`}>DOCX v{row.latest.version}</a>
               {row.latest.source_revision !== row.revision && " · Earlier grouping"}</small>}</td>
-          <td>{row.latest ? label(row.latest.review_status) : "—"}</td>
-          <td><div className="row">
-            <Link href={`/people/${id}/review/${row.id}`}>Preview and review</Link>
+          <td><span className="cell-label" aria-hidden="true">Human review</span>{row.latest ? <StatusBadge value={row.latest.review_status}>{label(row.latest.review_status)}</StatusBadge> : "—"}</td>
+          <td><div className="document-actions">
+            <Link className="text-link" href={`/people/${id}/review/${row.id}`}>Preview and review <ArrowRight size={14} aria-hidden="true" /></Link>
             {row.grouping_status === "REVIEW_REQUIRED" && <Button disabled={groupingAction.busy || !!row.archived_at || !!person.data?.archived_at}
               onClick={() => setInspection([row])}>Confirm &amp; Translate</Button>}
             {row.grouping_status === "CONFIRMED" && <Button disabled={action.busy || !!row.archived_at || !!person.data?.archived_at || pendingTranslation(row.processing)}
               onClick={() => void action.run(() => request(`/documents/${row.id}/translate`, "POST", { verify }), "Translation queued.")}>Translate again / queue</Button>}
-            <Button disabled={action.busy} onClick={() => void action.run(() => request(`/documents/${row.id}/archive`, "POST"),
+            <div className="row"><Button variant="ghost" disabled={action.busy} onClick={() => void action.run(() => request(`/documents/${row.id}/archive`, "POST"),
               row.archived_at ? "Document restored." : "Document archived.")}>{row.archived_at ? "Restore" : "Archive"}</Button>
-            <Button disabled={action.busy} onClick={() => setModal(`document:${row.id}`)}>Delete</Button>
+            <Button variant="ghost" className="danger" disabled={action.busy} onClick={() => setModal(`document:${row.id}`)}>Delete</Button></div>
           </div></td>
         </tr>)}</tbody>
       </table></div></State></>}
     {tab === "Knowledge base" && <State query={documents}><KnowledgeBase person={person.data} documents={documents.data ?? []} /></State>}
-    {tab === "Original uploads" && <State query={originals} empty={!originals.data?.length}><div className="panel stack">
-      {originals.data?.map(row => <div className="row between" key={row.id}><span>{row.original_filename} · {row.page_count} pages</span>
+    {tab === "Original uploads" && <State query={originals} empty={!originals.data?.length} emptyTitle="No original uploads"><div className="panel record-list">
+      {originals.data?.map(row => <div className="row between record-row" key={row.id}><div><strong>{row.original_filename}</strong><p className="muted">{row.page_count} {row.page_count === 1 ? "page" : "pages"}</p></div>
         <div className="row"><a href={`${API}/uploads/${row.id}/pages/1`} target="_blank" rel="noreferrer">Preview first page</a>
           <a href={`${API}/uploads/${row.id}/download`}>Download original</a></div></div>)}</div></State>}
-    {tab === "Translation history" && <State query={documents} empty={!documents.data?.length}><div className="panel stack">
-      {documents.data?.map(row => <Link key={row.id} href={`/people/${id}/review/${row.id}`}>{row.title} · Versions and review</Link>)}</div></State>}
+    {tab === "Translation history" && <State query={documents} empty={!documents.data?.length} emptyTitle="No translation history"><div className="panel record-list">
+      {documents.data?.map(row => <Link className="row between record-row" key={row.id} href={`/people/${id}/review/${row.id}`}>{row.title}<span className="text-link">Versions and review <ArrowRight size={15} aria-hidden="true" /></span></Link>)}</div></State>}
     {tab === "Activity" && <Queue person={id} />}
     {modal === "upload" && <UploadModal id={id} close={() => setModal("")} />}
     {modal === "group" && <GroupModal person={id} originals={originals.data ?? []} documents={documents.data ?? []} close={() => setModal("")} />}
@@ -765,10 +839,13 @@ function PersonWorkspace({ id, initialTab = "Documents" }: { id: string; initial
 function Notices() {
   const query = useData<Notice[]>("/notifications", 20000);
   const action = useAction();
-  return <State query={query} empty={!query.data?.length}><div className="panel stack">{action.status}
-    {!!query.data?.some(row => !row.read_at) && <div><Button disabled={action.busy} onClick={() => void action.run(() =>
+  return <State query={query} empty={!query.data?.length} emptyTitle="No notifications yet" emptyDescription="Updates about your documents and jobs will appear here."><div className="panel record-list">{action.status}
+    {!!query.data?.some(row => !row.read_at) && <div className="record-row"><Button disabled={action.busy} onClick={() => void action.run(() =>
       request("/notifications/read-all", "POST"), "Notifications marked as read.")}>Mark all read</Button></div>}
-    {query.data?.map(row => <div className="row between" key={row.id}><div><strong>{row.title}</strong><p className="muted">{displayDate(row.created_at)}</p></div>
+    {query.data?.map(row => <div className="row between record-row" key={row.id}><div className="row notice-content">
+      <span className="person-icon"><Bell size={17} aria-hidden="true" /></span>
+      <div><strong>{row.title}</strong><p className="muted">{displayDate(row.created_at)}</p></div>
+    </div>
       {!row.read_at && <Button disabled={action.busy} onClick={() => void action.run(() =>
         request(`/notifications/${row.id}/read`, "POST"), "Notification marked as read.")}>Mark read</Button>}</div>)}
   </div></State>;
@@ -776,19 +853,19 @@ function Notices() {
 
 function SettingsPage() {
   const query = useData<{ timezone: string; max_upload_bytes: number; verification_default: boolean }>("/settings");
-  return <div className="stack"><h1>Settings</h1><State query={query}>{query.data && <dl className="panel stack">
-    <div><dt>Display timezone</dt><dd className="muted">{query.data.timezone}</dd></div>
-    <div><dt>Maximum file size</dt><dd className="muted">{query.data.max_upload_bytes.toLocaleString()} bytes</dd></div>
-    <div><dt>Verification default</dt><dd className="muted">{query.data.verification_default ? "Enabled" : "Disabled"}</dd></div>
+  return <div className="stack page-stack"><PageHeader title="Settings" description="View the defaults applied to this workspace." /><State query={query}>{query.data && <dl className="panel record-list settings-list">
+    <div className="record-row row between"><dt>Display timezone</dt><dd className="muted">{query.data.timezone}</dd></div>
+    <div className="record-row row between"><dt>Maximum file size</dt><dd className="muted">{query.data.max_upload_bytes.toLocaleString()} bytes</dd></div>
+    <div className="record-row row between"><dt>Verification default</dt><dd><StatusBadge value={query.data.verification_default ? "active" : ""}>{query.data.verification_default ? "Enabled" : "Disabled"}</StatusBadge></dd></div>
   </dl>}</State></div>;
 }
 
 function Records({ audit }: { audit: boolean }) {
   type RecordRow = { id: string; model?: string; operation?: string; input_tokens?: number; output_tokens?: number; cached_input_tokens?: number; reasoning_tokens?: number | null; processing_duration_ms?: number | null; attempt_number?: number | null; action?: string; resource_id?: string; created_at: string };
   const query = useData<RecordRow[]>(audit ? "/audit" : "/usage");
-  return <State query={query} empty={!query.data?.length}><div className="panel stack">
-    {!audit && <p className="muted">Estimated cost unavailable.</p>}
-    {query.data?.map(row => <div key={row.id} className="row between"><span>{audit ? `${row.action} · ${row.resource_id ?? "—"}` :
+  return <State query={query} empty={!query.data?.length} emptyTitle={audit ? "No audit entries yet" : "No usage recorded yet"}><div className="panel record-list">
+    {!audit && <p className="record-row muted">Estimated cost unavailable.</p>}
+    {query.data?.map(row => <div key={row.id} className="row between record-row"><span>{audit ? `${row.action} · ${row.resource_id ?? "—"}` :
       [row.operation && label(row.operation), row.model, `${row.input_tokens} input`, `${row.output_tokens} output`,
         `${row.cached_input_tokens} cached`, row.reasoning_tokens != null && `${row.reasoning_tokens} reasoning`,
         row.processing_duration_ms != null && `${(row.processing_duration_ms / 1000).toFixed(1)} s`,
@@ -803,6 +880,8 @@ function PrivateWorkspace({ route }: { route: string[] }) {
   const session = useData<{ display_name: string; role: string }>("/auth/me");
   const notices = useData<Notice[]>("/notifications", 20000);
   const [toast, setToast] = useState("");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuToggle = useRef<HTMLButtonElement>(null);
   const action = useAction();
   const current = route[0] ?? "";
   useEffect(() => {
@@ -834,18 +913,33 @@ function PrivateWorkspace({ route }: { route: string[] }) {
     { path: "settings", text: "Settings", icon: SettingsIcon },
     ...(session.data?.role === "admin" ? [{ path: "audit", text: "Audit log", icon: ClipboardList }] : []),
   ];
-  return <State query={session}><div className="shell"><aside className="sidebar">
-    <div className="brand"><FileStack size={20} className="brand-icon" /> Nepali Document<br />Intelligence</div>
+  const unread = notices.data?.filter(row => !row.read_at).length ?? 0;
+  return <State query={session}><div className="shell">
+    <a className="skip-link" href="#main-content">Skip to content</a>
+    <aside className="sidebar" onKeyDown={event => {
+      if (event.key === "Escape" && menuOpen) { setMenuOpen(false); menuToggle.current?.focus(); }
+    }}>
+    <div className="sidebar-heading">
+      <Link href="/" className="home-link" onClick={() => setMenuOpen(false)}><Brand /></Link>
+      <button ref={menuToggle} type="button" className="btn ghost menu-toggle" aria-label={menuOpen ? "Close navigation" : "Open navigation"}
+        aria-controls="sidebar-menu" aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}>
+        {menuOpen ? <X size={21} aria-hidden="true" /> : <Menu size={21} aria-hidden="true" />}
+      </button>
+    </div>
+    <div className="sidebar-menu" id="sidebar-menu" data-open={menuOpen}>
     <nav className="navigation" aria-label="Main navigation">
-      {nav.map(({ path, text, icon: Icon }) => <Link href={`/${path}`} key={path} aria-current={current === path ? "page" : undefined}>
-        <Icon size={17} /> {text}{path === "notifications" && !!notices.data?.filter(row => !row.read_at).length && <span>· {notices.data.filter(row => !row.read_at).length}</span>}
+      {nav.map(({ path, text, icon: Icon }) => <Link href={`/${path}`} key={path} aria-current={current === path ? "page" : undefined} onClick={() => setMenuOpen(false)}>
+        <Icon size={18} aria-hidden="true" /> {text}{path === "notifications" && unread > 0 && <span className="nav-count" aria-label={`${unread} unread`}>{unread}</span>}
       </Link>)}
     </nav>
-    <footer className="stack"><span>{session.data?.display_name}</span>
+    <footer className="sidebar-account">
+      <div className="account-identity"><span className="avatar" aria-hidden="true">{session.data?.display_name.trim().slice(0, 1).toUpperCase() || "?"}</span>
+        <div><strong>{session.data?.display_name}</strong><small>{session.data?.role}</small></div></div>
       <div><Button variant="ghost" disabled={action.busy} onClick={() => void action.run(async () => {
         await request("/auth/logout", "POST"); router.replace("/login"); router.refresh(); cache.clear();
       }, "Signed out.")}><LogOut size={16} /> Sign out</Button></div>{action.status}</footer>
-  </aside><main className="content">
+    </div>
+  </aside><div className="workspace-main"><main id="main-content" tabIndex={-1} className="content">
     {current === "" && <People dashboard />}
     {current === "people" && (route[1] ? route[2] === "review" && route[3] ? (
       route[4] === "highlights" && route[5]
@@ -855,12 +949,14 @@ function PrivateWorkspace({ route }: { route: string[] }) {
         : <ReviewScreen key={`${route[3]}:${route[4] ?? ""}`} person={route[1]} id={route[3]} initialVersion={route[4]} />
     )
       : <PersonWorkspace key={`${route[1]}:${route[2] ?? ""}`} id={route[1]} initialTab={route[2] === "knowledge-base" ? "Knowledge base" : "Documents"} /> : <People dashboard={false} />)}
-    {current === "queue" && <div className="stack"><h1>Processing queue</h1><Queue /></div>}
-    {current === "notifications" && <div className="stack"><h1>Notifications</h1><Notices /></div>}
-    {["usage", "audit"].includes(current) && <div className="stack"><h1>{current === "usage" ? "Usage" : "Audit log"}</h1><Records audit={current === "audit"} /></div>}
+    {current === "queue" && <div className="stack page-stack"><PageHeader title="Processing queue" description="Track and manage document processing and export jobs." /><Queue /></div>}
+    {current === "notifications" && <div className="stack page-stack"><PageHeader title="Notifications" /><Notices /></div>}
+    {["usage", "audit"].includes(current) && <div className="stack page-stack">
+      <PageHeader title={current === "usage" ? "Usage" : "Audit log"} description={current === "usage" ? "Review model activity and token consumption." : "Review recorded workspace actions."} /><Records audit={current === "audit"} />
+    </div>}
     {current === "settings" && <SettingsPage />}
-    {current && !nav.some(item => item.path === current) && <h1>Page unavailable</h1>}
-  </main>{toast && <div role="status" className="toast panel row">{toast}<Button variant="ghost" aria-label="Dismiss notification" onClick={() => setToast("")}><X size={16} /></Button></div>}</div></State>;
+    {current && !nav.some(item => item.path === current) && <PageHeader title="Page unavailable"><Button asChild><Link href="/">Back to dashboard</Link></Button></PageHeader>}
+  </main></div>{toast && <div role="status" className="toast panel row">{toast}<Button variant="ghost" aria-label="Dismiss notification" onClick={() => setToast("")}><X size={16} /></Button></div>}</div></State>;
 }
 
 export function WorkspaceApp({ route }: { route: string[] }) {
