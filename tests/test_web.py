@@ -946,7 +946,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.alice.get(f"/api/v1/translations/{base['id']}/download").status_code, 200)
 
     def test_full_edit_reads_positioned_and_inline_vml_textboxes(self):
-        _, source = self.confirmed_document(category="land")
+        person, source = self.confirmed_document(category="land")
         word = Word()
         paragraph = word.add_paragraph()
         vml = "urn:schemas-microsoft-com:vml"
@@ -958,6 +958,9 @@ class WebTests(unittest.TestCase):
              "v-text-anchor:middle", "Synthetic seal"),
             ("rect", "width:60pt;height:28pt;v-text-anchor:top",
              "v-text-anchor:middle", "Synthetic note"),
+            ("rect", "position:absolute;left:180pt;top:140pt;width:200pt;height:26pt;"
+                     "mso-position-horizontal-relative:page;mso-position-vertical-relative:page;",
+             "v-text-anchor:top;mso-fit-shape-to-text:false", "Synthetic citizenship details"),
         ]:
             paragraph.add_run()._r.append(parse_xml(
                 f'<w:pict xmlns:w="{word_ns}" xmlns:v="{vml}"><v:{shape} style="{style}">'
@@ -977,6 +980,11 @@ class WebTests(unittest.TestCase):
         self.assertEqual(editable.status_code, 200)
         self.assertEqual(self.bob.get(download, params={"for_edit": True}).status_code, 404)
         self.assertEqual(self.alice.get(download).content, original.content)
+        with main.Session() as db:
+            stored = db.get(Translation, UUID(upload.json()["id"]))
+            raw = storage.path_for(stored.docx_storage_key).read_bytes()
+        with ZipFile(io.BytesIO(raw)) as archive:
+            saved = parse_xml(archive.read("word/document.xml"))
         with ZipFile(io.BytesIO(original.content)) as archive:
             before = parse_xml(archive.read("word/document.xml"))
         with ZipFile(io.BytesIO(editable.content)) as archive:
@@ -984,14 +992,32 @@ class WebTests(unittest.TestCase):
         boxes_before = list(before.iter(f"{{{vml}}}textbox"))
         boxes_after = list(after.iter(f"{{{vml}}}textbox"))
         self.assertEqual([box.get("style") for box in boxes_after],
-                         ["mso-fit-shape-to-text:false", None, "v-text-anchor:middle"])
+                         ["mso-fit-shape-to-text:false", None, "v-text-anchor:middle",
+                          "mso-fit-shape-to-text:false"])
+        saved_shape = list(saved.iter(f"{{{vml}}}textbox"))[-1].getparent()
+        self.assertIn(";left:180pt;top:140pt;", saved_shape.get("style"))
+        download_shape = boxes_before[-1].getparent()
+        self.assertEqual(download_shape.get("style"),
+                         "position:absolute;margin-left:180pt;margin-top:140pt;width:200pt;height:26pt;"
+                         "mso-position-horizontal-relative:page;mso-position-vertical-relative:page;")
+        self.assertEqual(boxes_before[-1].get("style"), "v-text-anchor:top;mso-fit-shape-to-text:false")
+        self.assertEqual(boxes_after[-1].getparent().get("style"),
+                         download_shape.get("style") + "v-text-anchor:top")
         namespaces = {"w": word_ns}
-        for original_box, editable_box in zip(boxes_before, boxes_after, strict=True):
-            self.assertEqual(editable_box.getparent().attrib, original_box.getparent().attrib)
+        for index, (original_box, editable_box) in enumerate(zip(boxes_before, boxes_after, strict=True)):
+            if index < 3:
+                self.assertEqual(editable_box.getparent().attrib, original_box.getparent().attrib)
             self.assertEqual(editable_box.get("inset"), original_box.get("inset"))
             self.assertEqual(editable_box.xpath(".//w:t/text()", namespaces=namespaces),
                              original_box.xpath(".//w:t/text()", namespaces=namespaces))
             self.assertEqual(editable_box.xpath(".//w:highlight/@w:val", namespaces=namespaces), ["yellow"])
+        export = self.alice.post(f"/api/v1/people/{person}/export", json={})
+        self.assertEqual(export.status_code, 202, export.text)
+        worker.process(export.json()["id"])
+        package = self.alice.get(f"/api/v1/jobs/{export.json()['id']}/download")
+        self.assertEqual(package.status_code, 200, package.text)
+        with ZipFile(io.BytesIO(package.content)) as archive:
+            self.assertEqual(archive.read(archive.namelist()[0]), original.content)
 
     def test_highlight_preview_and_save_keep_other_highlights_and_compatibility_copy(self):
         _, source = self.confirmed_document()

@@ -490,22 +490,31 @@ test("reviews highlighted text with the translated preview", async ({ page, cont
   await expect(page.getByRole("heading", { name: "Document review" })).toBeVisible();
 });
 
-for (const sample of ["citizenship", "land", "legacy inline oval", "oval with custom text bounds"]) {
+for (const sample of ["citizenship", "land", "legacy inline oval", "oval with custom text bounds", "top-aligned citizenship field"]) {
   test(`edits and reopens a synthetic ${sample} DOCX in the browser`, async ({ page, context }) => {
     await page.setViewportSize({ width: 1460, height: 1020 });
     await context.addCookies([{ name: "ndi_session", value: "synthetic", url: "http://localhost:3000", httpOnly: true }]);
     let fixture = readFileSync(join(__dirname, "fixtures", `synthetic-${sample === "land" ? "land" : "citizenship"}.docx`));
-    if (sample === "legacy inline oval" || sample === "oval with custom text bounds") {
+    if (sample === "legacy inline oval" || sample === "oval with custom text bounds" || sample === "top-aligned citizenship field") {
       const parts = unzipSync(fixture);
       const xml = strFromU8(parts["word/document.xml"]);
-      parts["word/document.xml"] = strToU8(sample === "legacy inline oval"
-        ? xml.replace(
+      let edited: string;
+      if (sample === "legacy inline oval") {
+        edited = xml.replace(
           /<v:oval id="Shape1"[^>]*><v:textbox[^>]*>/,
           '<v:oval style="width:76pt;height:28pt;v-text-anchor:middle" strokecolor="#777777" strokeweight="0.75pt">'
           + '<v:fill color="#FFFFFF" opacity="0"/><v:stroke color="#777777"/>'
           + '<v:textbox inset="0,0,0,0" style="v-text-anchor:middle">',
-        )
-        : xml.replace(/(<v:oval id="Shape1"[^>]*>)/, '$1<v:path textboxrect="5500,5500,16000,16000"/>'));
+        );
+      } else if (sample === "oval with custom text bounds") {
+        edited = xml.replace(/(<v:oval id="Shape1"[^>]*>)/, '$1<v:path textboxrect="5500,5500,16000,16000"/>');
+      } else {
+        // Layout produced by the API compatibility pass for a top-aligned field.
+        edited = xml.replace(/<v:rect[^>]*><v:textbox[^>]*>[\s\S]*?<\/v:textbox>/g, shape => shape.includes("Synthetic Name")
+          ? shape.replace("margin-left:", "left:").replace("margin-top:", "top:").replace("v-text-anchor:middle", "v-text-anchor:top")
+          : shape);
+      }
+      parts["word/document.xml"] = strToU8(edited);
       fixture = Buffer.from(zipSync(parts));
     }
     const version = { id: "v1", version: 1, source_revision: 1, has_preview: false, review_status: "UNREVIEWED", review_notes: "" };

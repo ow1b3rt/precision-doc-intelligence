@@ -18,6 +18,7 @@ from sqlalchemy import func, or_, select, update
 import main as engine
 from date_rules import calendar_instructions
 from .db import Document, Job, LayoutTemplate, Notification, Person, ProfileFact, Session, Translation, Upload, Usage, User, now
+from .editor_docx import compatible_docx
 from .formats import source_signature
 from .layouts import find_format, layout_family, layout_instructions, remember_layout, standardize
 from .profiles import (ARTIFACT, Extraction, artifact_instructions, compare_facts, comparison_context, confirmed_references,
@@ -274,8 +275,13 @@ def export(db, job):
                 if document.person_id != job.person_id or document.deleted_at:
                     raise ValueError("Unavailable document")
                 safe = "".join(c if c.isalnum() or c in " _-" else "_" for c in document.title)
-                archive.write(path_for(translation.docx_storage_key),
-                              f"{safe[:100]}_{str(document.id)[:8]}_v{translation.version}.docx")
+                source = path_for(translation.docx_storage_key)
+                filename = f"{safe[:100]}_{str(document.id)[:8]}_v{translation.version}.docx"
+                data = compatible_docx(source)
+                if data is None:
+                    archive.write(source, filename)
+                else:
+                    archive.writestr(filename, data)
         job.artifact_key = key
     except BaseException:
         target.unlink(missing_ok=True)

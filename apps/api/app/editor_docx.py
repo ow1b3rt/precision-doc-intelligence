@@ -9,7 +9,9 @@ from .storage import MAX_BYTES
 
 
 VML = "{urn:schemas-microsoft-com:vml}"
+WORD = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 STORY_XML = re.compile(r"word/(?:document|header[^/]*|footer[^/]*|footnotes|endnotes)\.xml")
+POSITION_LENGTH = re.compile(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:pt|in|cm|mm|pc|px)|0")
 
 
 def style_properties(style):
@@ -21,10 +23,36 @@ def style_properties(style):
     return properties
 
 
-def editor_story(xml, parser):
-    root = etree.fromstring(xml, parser)
-    if root.getroottree().docinfo.doctype:
-        raise ValueError("Unsupported Word XML")
+def normalize_positions(root):
+    changed = False
+    for picture in root.iter(WORD + "pict"):
+        for shape in picture:
+            if not isinstance(shape.tag, str) or not shape.tag.startswith(VML):
+                continue
+            style = shape.get("style", "")
+            properties = style_properties(style)
+            if properties.get("position") != "absolute":
+                continue
+            replacements = {}
+            for edge, axis in (("left", "horizontal"), ("top", "vertical")):
+                margin = f"margin-{edge}"
+                if (margin not in properties and properties.get(f"mso-position-{axis}-relative")
+                        and properties.get(f"mso-position-{axis}", "absolute") == "absolute"
+                        and POSITION_LENGTH.fullmatch(properties.get(edge, ""))):
+                    replacements[edge] = margin
+            if replacements:
+                # Word uses margin offsets for floating shapes anchored to a Word reference.
+                rules = []
+                for rule in style.split(";"):
+                    name, separator, value = rule.partition(":")
+                    replacement = replacements.get(name.strip().lower())
+                    rules.append(f"{replacement}:{value}" if separator and replacement else rule)
+                shape.set("style", ";".join(rules))
+                changed = True
+    return changed
+
+
+def normalize_editor_anchors(root):
     changed = False
     for box in root.iter(VML + "textbox"):
         shape = box.getparent()
@@ -32,10 +60,15 @@ def editor_story(xml, parser):
             continue
         style = box.get("style", "")
         anchor = style_properties(style).get("v-text-anchor")
-        if not anchor or anchor != style_properties(shape.get("style", "")).get("v-text-anchor"):
+        shape_style = shape.get("style", "")
+        shape_anchor = style_properties(shape_style).get("v-text-anchor")
+        if not anchor or (shape_anchor and shape_anchor != anchor):
             continue
-        # The browser editor reads this property on the shape. A duplicate on the
-        # textbox itself can cause it to drop the entire drawing and its text.
+        # The browser editor drops drawings with an anchor on the textbox.
+        # Keep the anchor on the shape so both placement and text survive.
+        if not shape_anchor:
+            shape.set("style", ";".join(filter(None, (shape_style.rstrip().rstrip(";"),
+                                                      f"v-text-anchor:{anchor}"))))
         remaining = [rule for rule in style.split(";")
                      if rule.partition(":")[0].strip().lower() != "v-text-anchor" and rule.strip()]
         if remaining:
@@ -43,11 +76,21 @@ def editor_story(xml, parser):
         else:
             del box.attrib["style"]
         changed = True
+    return changed
+
+
+def compatible_story(xml, parser, for_edit):
+    root = etree.fromstring(xml, parser)
+    if root.getroottree().docinfo.doctype:
+        raise ValueError("Unsupported Word XML")
+    changed = normalize_positions(root)
+    if for_edit:
+        changed = normalize_editor_anchors(root) or changed
     return etree.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True) if changed else None
 
 
-def editor_docx(path):
-    """Prepare a compatible copy for Full edit, or return None when no changes are needed."""
+def compatible_docx(path, *, for_edit=False):
+    """Return a Word-compatible copy when the saved document needs normalization."""
     parser = etree.XMLParser(resolve_entities=False, no_network=True)
     try:
         with ZipFile(path) as source:
@@ -58,7 +101,7 @@ def editor_docx(path):
             updated = {}
             for member in members:
                 if STORY_XML.fullmatch(member.filename):
-                    story = editor_story(source.read(member), parser)
+                    story = compatible_story(source.read(member), parser, for_edit)
                     if story is not None:
                         updated[member.filename] = story
             if not updated:

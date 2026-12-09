@@ -25,7 +25,7 @@ from .assignments import active_documents, awaiting_review, current_versions, se
 from .corrections import correction_matches
 from .db import (Audit, Document, Job, LayoutTemplate, LoginSession, Notification, Person, ProfileFact, Session, SourcePage,
                  Translation, Upload, Usage, User, now)
-from .editor_docx import editor_docx
+from .editor_docx import compatible_docx
 from .highlights import apply_highlights, highlight_list
 from .layouts import learn_approved_translation, template_from
 from .profiles import extraction_states, profile_query, profile_sections
@@ -956,13 +956,12 @@ def translated_docx(identifier: UUID, for_edit: bool = False, user=auth_dep, db=
     filename = f"translation-v{row.version}.docx"
     mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     artifact = asset(row.docx_storage_key, filename, mime)
-    if for_edit:
-        try:
-            data = editor_docx(artifact.path)
-        except (ValueError, OSError):
-            raise HTTPException(422, "Word document could not be prepared for editing") from None
-        if data is not None:
-            return Response(data, media_type=mime, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+    try:
+        data = compatible_docx(artifact.path, for_edit=for_edit)
+    except (ValueError, OSError):
+        raise HTTPException(422, "Word document could not be prepared") from None
+    if data is not None:
+        return Response(data, media_type=mime, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
     return artifact
 
 

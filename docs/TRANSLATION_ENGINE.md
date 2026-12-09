@@ -16,7 +16,7 @@ Translation and verification instructions require native yellow highlighting on 
 
 In Document review, select **Review highlights** to open the selected version on a dedicated page with editing controls and the translated preview. The edited PDF preview refreshes as you type. **Confirm highlight** clears the yellow mark in the draft and advances to the next item. Replacing a reading without confirming it keeps the yellow mark. **Save as new version** opens the new version on the same review page and keeps its link to the version you reviewed. **Document review** returns to the selected version and provides the original preview.
 
-**Full edit** opens the selected DOCX in the browser using EigenPal's React editor. **Save as new version** returns to Document review, links the result to the version you edited, and queues the LibreOffice PDF preview. The browser editor may wrap text differently in tight shapes, so use the saved PDF to check exported layout. **Corrected Word document** also accepts files edited in desktop Word or LibreOffice.
+Word downloads and new ZIP exports normalize offsets on floating VML shapes so Word places fields at their intended coordinates. **Full edit** also places compatible legacy text-box anchors on the outer shape so EigenPal can edit the fields. **Save as new version** returns to Document review, links the result to the version you edited, and queues the LibreOffice PDF preview. The browser editor may wrap text differently in tight shapes, so use the saved PDF to check exported layout. **Corrected Word document** also accepts files edited in desktop Word or LibreOffice.
 
 ## Dates
 
