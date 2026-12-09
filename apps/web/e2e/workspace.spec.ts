@@ -51,6 +51,8 @@ test("staff and student see the actions available at each review stage", async (
       return reply(account);
     }
     if (path === "/accounts") return reply(staffCreated ? [account] : []);
+    if (path === "/consultancies") return reply([{ ...account, student_count: Number(registered) }]);
+    if (path === `/consultancies/${account.id}`) return reply({ ...account, student_count: Number(registered) });
     if (path === "/students" && post) {
       expect(route.request().postDataJSON()).toMatchObject({ full_name: student.full_name, account: { username: "demo-student" } });
       registered = true;
@@ -96,6 +98,8 @@ test("staff and student see the actions available at each review stage", async (
   await page.getByRole("button", { name: "Create account" }).click();
   await expect(page.getByRole("button", { name: "Manage demo-consultancy" })).toBeVisible();
   await capture("accounts", [768, 1440]);
+  await page.getByRole("link", { name: "Consultancies" }).click();
+  await expect(page.getByRole("link", { name: /Demo Consultancy.*0 students/ })).toBeVisible();
 
   role = "consultancy";
   await page.goto("/students");
@@ -105,6 +109,7 @@ test("staff and student see the actions available at each review stage", async (
   await page.getByLabel("Initial password").fill("synthetic-initial-password");
   await page.getByRole("button", { name: "Create student" }).click();
   await expect(page.getByRole("heading", { name: student.full_name })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Consultancies" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Manage student login" })).toHaveCount(0);
   await page.getByRole("button", { name: "Upload files" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
@@ -114,7 +119,12 @@ test("staff and student see the actions available at each review stage", async (
   await expect(page.getByRole("button", { name: "Upload files" })).toBeFocused();
 
   role = "translator";
-  await page.goto("/students/student-one");
+  await page.goto("/consultancies");
+  await expect(page.getByRole("link", { name: /Demo Consultancy.*1 student/ })).toBeVisible();
+  await capture("consultancies", [390, 1024, 1440]);
+  await page.getByRole("link", { name: /Demo Consultancy.*1 student/ }).click();
+  await expect(page.getByRole("heading", { name: "Demo Consultancy" })).toBeVisible();
+  await page.getByRole("link", { name: /Synthetic Student/ }).click();
   await page.getByRole("button", { name: "Start translation" }).click();
   await page.getByRole("link", { name: "Preview and review" }).click();
   await expect(page.getByRole("link", { name: "Full edit" })).toBeVisible();
@@ -123,7 +133,8 @@ test("staff and student see the actions available at each review stage", async (
   await expect(page.getByText("Submitted for review.")).toBeVisible();
 
   role = "reviewer";
-  await page.goto("/students/student-one");
+  await page.goto(`/consultancies/${account.id}`);
+  await page.getByRole("link", { name: /Synthetic Student/ }).click();
   await page.getByRole("link", { name: "Open review" }).click();
   await expect(page.getByRole("link", { name: "Full edit" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Save review" })).toBeVisible();

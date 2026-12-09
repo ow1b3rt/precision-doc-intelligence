@@ -42,6 +42,7 @@ export const displayDate = (value: string) =>
 
 export type Role = "admin" | "consultancy" | "translator" | "reviewer" | "student";
 export type Account = { id: string; username: string; role: Role; display_name: string; is_active: boolean };
+export type Consultancy = { id: string; display_name: string; is_active: boolean; student_count: number };
 export type Person = { id: string; full_name: string; reference_code: string; notes?: string; created_at: string; updated_at?: string; archived_at?: string;
   managed?: boolean; consultancy_id?: string | null; translator_id?: string | null; student_account?: Pick<Account, "id" | "username" | "is_active"> | null };
 export type SourcePage = [string, number];

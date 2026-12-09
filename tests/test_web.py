@@ -637,8 +637,8 @@ class WebTests(unittest.TestCase):
             self.assertEqual(response.status_code, 201, response.text)
             return response.json()["id"], self.login(name)
 
-        _, consultancy = staff("consultancy", "consultancy")
-        _, outsider = staff("consultancy", "other-consultancy")
+        consultancy_id, consultancy = staff("consultancy", "consultancy")
+        outsider_id, outsider = staff("consultancy", "other-consultancy")
         second_id, second_translator = staff("translator", "second-translator")
         account_data = {"role": "reviewer", "username": "blocked", "display_name": "Blocked",
                         "password": "Synthetic password 123"}
@@ -661,6 +661,17 @@ class WebTests(unittest.TestCase):
         student_client = self.login("student-one")
         self.assertEqual([row["id"] for row in student_client.get("/api/v1/students").json()], [first])
         workspace = f"/api/v1/students/{first}"
+        directory = "/api/v1/consultancies"
+        self.assertEqual({row["id"]: row["student_count"] for row in self.alice.get(directory).json()},
+                         {consultancy_id: 2, outsider_id: 0})
+        self.assertEqual([(row["id"], row["student_count"]) for row in translator.get(directory).json()],
+                         [(consultancy_id, 1)])
+        self.assertEqual([row["id"] for row in translator.get(f"/api/v1/students?consultancy_id={consultancy_id}").json()],
+                         [first])
+        self.assertEqual(translator.get(f"{directory}/{outsider_id}").status_code, 404)
+        self.assertEqual(translator.get(f"/api/v1/students?consultancy_id={outsider_id}").status_code, 404)
+        self.assertEqual(student_client.get(directory).status_code, 403)
+        self.assertEqual(consultancy.get(directory).status_code, 403)
         self.assertNotIn("notes", student_client.get(workspace).json())
         self.assertEqual(outsider.get(workspace).status_code, 404)
         self.assertEqual(other_translator.get(workspace).status_code, 404)
@@ -715,7 +726,11 @@ class WebTests(unittest.TestCase):
         reviewer, other_reviewer = ((reviewer_one, reviewer_two) if reviewer_id == first_reviewer_id
                                     else (reviewer_two, reviewer_one))
         self.assertEqual(other_reviewer.get(translation + "/source").status_code, 404)
+        self.assertEqual(other_reviewer.get(directory).json(), [])
         self.assertEqual(reviewer.get(translation + "/source").status_code, 200)
+        self.assertEqual(reviewer.get(f"{directory}/{consultancy_id}").json()["student_count"], 1)
+        self.assertEqual([row["id"] for row in reviewer.get(f"/api/v1/students?consultancy_id={consultancy_id}").json()],
+                         [first])
         self.assertEqual(reviewer.get(workspace + "/uploads").status_code, 403)
         source_upload = pending["pages"][0][0]
         self.assertEqual(reviewer.get(f"/api/v1/uploads/{source_upload}/download").status_code, 404)

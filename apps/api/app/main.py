@@ -354,12 +354,47 @@ def settings(user=auth_dep):
             "max_upload_bytes": MAX_BYTES}
 
 
+def scoped_consultancies(user):
+    require_role(user, "translator", "reviewer")
+    students = (visible_people(user).with_only_columns(Person.consultancy_id, func.count().label("student_count"))
+                .where(Person.consultancy_id.is_not(None)).group_by(Person.consultancy_id).subquery())
+    query = (select(User.id, User.display_name, User.is_active,
+                    func.coalesce(students.c.student_count, 0).label("student_count"))
+             .join(students, students.c.consultancy_id == User.id, isouter=user.role == "admin")
+             .where(User.role == "consultancy"))
+    return query
+
+
+def consultancy_for(db, user, identifier):
+    row = db.execute(scoped_consultancies(user).where(User.id == identifier)).mappings().first()
+    if row is None:
+        raise HTTPException(404, "Consultancy unavailable")
+    return dict(row)
+
+
+@api.get("/consultancies")
+def consultancies(offset: int = 0, search: str = Query("", max_length=160), user=auth_dep, db=db_dep):
+    query = scoped_consultancies(user)
+    if search.strip():
+        query = query.where(User.display_name.icontains(search.strip(), autoescape=True))
+    rows = db.execute(query.order_by(User.display_name, User.id).offset(max(0, offset)).limit(100)).mappings()
+    return [dict(row) for row in rows]
+
+
+@api.get("/consultancies/{identifier}")
+def get_consultancy(identifier: UUID, user=auth_dep, db=db_dep):
+    return consultancy_for(db, user, identifier)
+
+
 @api.get("/students")
 @api.get("/people")
 def people(offset: int = 0, search: str = Query("", max_length=160), sort: str = "recent",
            archived: bool | None = None, assignment: Literal["translator", "reviewer"] | None = None,
-           user=auth_dep, db=db_dep):
+           consultancy_id: UUID | None = None, user=auth_dep, db=db_dep):
     query = visible_people(user)
+    if consultancy_id is not None:
+        consultancy_for(db, user, consultancy_id)
+        query = query.where(Person.consultancy_id == consultancy_id)
     if assignment:
         require_role(user)
         active = select(User.id).where(User.is_active.is_(True), User.role == assignment)

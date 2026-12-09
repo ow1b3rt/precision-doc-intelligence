@@ -2,14 +2,14 @@
 
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { ArrowLeft, ArrowRight, Bell, ClipboardList, Columns2, FileStack, FolderOpen, LayoutDashboard, LogOut, Maximize, Menu, Plus, Settings as SettingsIcon, UploadCloud, UserRound, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Bell, Building2, ClipboardList, Columns2, FileStack, FolderOpen, LayoutDashboard, LogOut, Maximize, Menu, Plus, Settings as SettingsIcon, UploadCloud, UserRound, X } from "lucide-react";
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
-import { API, csrf, displayDate, request, upload, type Account, type Role, type CorrectionReview, type DocumentRow, type Job, type Notice, type Original, type Person, type Profile, type ProfileFact, type SourcePage, type UploadResult, type Version } from "./client";
+import { API, csrf, displayDate, request, upload, type Account, type Consultancy, type Role, type CorrectionReview, type DocumentRow, type Job, type Notice, type Original, type Person, type Profile, type ProfileFact, type SourcePage, type UploadResult, type Version } from "./client";
 import { Pdf } from "./pdf";
 import { Brand, Button, PageHeader, StatusBadge } from "./ui";
 
@@ -138,7 +138,37 @@ function DashboardActivity({ stats }: { stats: DashboardStats }) {
   </div>;
 }
 
-function Students({ dashboard, role }: { dashboard: boolean; role: Role }) {
+function Consultancies() {
+  const [search, setSearch] = useState("");
+  const [offset, setOffset] = useState(0);
+  const consultancies = useData<Consultancy[]>("/consultancies?" + new URLSearchParams({ search, offset: String(offset) }));
+  return <div className="stack page-stack">
+    <PageHeader title="Consultancies" description="Browse students by consultancy." />
+    <div className="panel filters">
+      <label className="search-field">Search consultancies<input value={search} maxLength={160}
+        onChange={event => { setSearch(event.target.value); setOffset(0); }} /></label>
+    </div>
+    <State query={consultancies} empty={!consultancies.data?.length} emptyTitle="No matching consultancies">
+      <div className="panel people-list"><ul>
+        {consultancies.data?.map(consultancy => <li key={consultancy.id}>
+          <Link className="person-link" href={`/consultancies/${consultancy.id}`}>
+            <span className="person-icon"><Building2 size={19} aria-hidden="true" /></span>
+            <span className="person-details"><strong>{consultancy.display_name}</strong>
+              <span className="muted">{consultancy.student_count} {consultancy.student_count === 1 ? "student" : "students"}</span></span>
+            {!consultancy.is_active && <StatusBadge value="archived">Disabled</StatusBadge>}
+            <ArrowRight className="person-arrow" size={17} aria-hidden="true" />
+          </Link>
+        </li>)}
+      </ul></div>
+    </State>
+    {(offset > 0 || consultancies.data?.length === 100) && <div className="row">
+      <Button disabled={offset === 0} onClick={() => setOffset(offset - 100)}>Previous page</Button>
+      <Button disabled={consultancies.data?.length !== 100} onClick={() => setOffset(offset + 100)}>Next page</Button>
+    </div>}
+  </div>;
+}
+
+function Students({ dashboard, role, consultancyId }: { dashboard: boolean; role: Role; consultancyId?: string }) {
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState("recent");
   const [archived, setArchived] = useState("");
@@ -147,15 +177,22 @@ function Students({ dashboard, role }: { dashboard: boolean; role: Role }) {
   const filters = new URLSearchParams({ search, sort, offset: String(offset) });
   if (archived) filters.set("archived", archived);
   if (assignment) filters.set("assignment", assignment);
+  if (consultancyId) filters.set("consultancy_id", consultancyId);
+  const consultancy = useData<Consultancy>(`/consultancies/${consultancyId}`, undefined, !!consultancyId);
   const people = useData<Person[]>("/students?" + filters);
   const stats = useData<DashboardStats>("/dashboard", 4500, dashboard);
   const action = useAction();
   const router = useRouter();
   const [creating, setCreating] = useState(false);
   const filtered = !!(search || archived || assignment);
-  const canCreate = role === "admin" || role === "consultancy";
+  const canCreate = !consultancyId && (role === "admin" || role === "consultancy");
+  if (consultancyId && !consultancy.data) {
+    return <State query={consultancy}>{null}</State>;
+  }
   return <div className="stack page-stack">
-    <PageHeader title={dashboard ? "Dashboard" : "Students"} description={dashboard ? "At a glance across your document workspaces." : "Find and manage individual document workspaces."}>
+    {consultancyId && <Link className="text-link back-link" href="/consultancies"><ArrowLeft size={15} aria-hidden="true" /> Consultancies</Link>}
+    <PageHeader title={dashboard ? "Dashboard" : consultancy.data?.display_name ?? "Students"}
+      description={dashboard ? "At a glance across your document workspaces." : consultancyId ? "Student workspaces at this consultancy." : "Find and manage individual document workspaces."}>
       {canCreate && <Button variant="primary" onClick={() => setCreating(true)}><Plus size={18} aria-hidden="true" /> New student</Button>}
     </PageHeader>
     {dashboard && <State query={stats}>{stats.data && <DashboardOverview stats={stats.data} />}</State>}
@@ -174,7 +211,7 @@ function Students({ dashboard, role }: { dashboard: boolean; role: Role }) {
         {dashboard && <div className="row between"><h2>Recent students</h2><Link className="text-link" href="/students">View all students <ArrowRight size={15} aria-hidden="true" /></Link></div>}
         <State query={people} empty={!people.data?.length}
           emptyTitle={filtered ? "No matching students" : "No students yet"}
-          emptyDescription={filtered ? "Try a different search or filter." : canCreate ? "Create a student to start organizing their documents." : "Assigned students will appear here."}>
+          emptyDescription={filtered ? "Try a different search or filter." : consultancyId ? undefined : canCreate ? "Create a student to start organizing their documents." : "Assigned students will appear here."}>
           <div className="panel people-list"><ul>
             {people.data?.slice(0, dashboard ? 5 : 100).map(person => <li key={person.id}>
               <Link className="person-link" href={`/students/${person.id}`}>
@@ -1139,6 +1176,7 @@ function PrivateWorkspace({ route }: { route: string[] }) {
   const role = session.data?.role;
   const admin = role === "admin";
   const mayEdit = admin || role === "translator";
+  const browseConsultancies = mayEdit || role === "reviewer";
   useEffect(() => {
     if (session.error?.message === "Sign in required") router.replace("/login");
   }, [session.error, router]);
@@ -1162,6 +1200,7 @@ function PrivateWorkspace({ route }: { route: string[] }) {
   const nav = [
     ...(admin ? [{ path: "", text: "Dashboard", icon: LayoutDashboard }] : []),
     role === "student" ? { path: "", text: "My documents", icon: FileStack } : { path: "students", text: "Students", icon: UserRound },
+    ...(browseConsultancies ? [{ path: "consultancies", text: "Consultancies", icon: Building2 }] : []),
     ...(mayEdit ? [{ path: "queue", text: "Processing queue", icon: ClipboardList }] : []),
     { path: "notifications", text: "Notifications", icon: Bell },
     ...(mayEdit ? [{ path: "usage", text: "Usage", icon: FolderOpen }] : []),
@@ -1206,6 +1245,9 @@ function PrivateWorkspace({ route }: { route: string[] }) {
       ? <PersonWorkspace key={`${route[1]}:${route[2] ?? ""}`} id={route[1]} initialTab={route[2] === "knowledge-base" ? "Knowledge base" : "Documents"} role={role} />
       : <ClientWorkspace key={route[1]} id={route[1]} role={role} />
     : role === "student" ? <StudentHome /> : <Students dashboard={false} role={role} />)}
+    {role && browseConsultancies && current === "consultancies" && (route[1]
+      ? <Students key={route[1]} dashboard={false} role={role} consultancyId={route[1]} />
+      : <Consultancies />)}
     {mayEdit && current === "queue" && <div className="stack page-stack"><PageHeader title="Processing queue" description="Track and manage document processing and export jobs." /><Queue /></div>}
     {current === "notifications" && <div className="stack page-stack"><PageHeader title="Notifications" /><Notices /></div>}
     {((mayEdit && current === "usage") || (admin && current === "audit")) && <div className="stack page-stack">
