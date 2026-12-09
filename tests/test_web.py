@@ -22,7 +22,7 @@ from sqlalchemy import create_engine, select, text
 from sqlalchemy.pool import StaticPool
 
 from apps.api.app import main, profiles, quality, security, storage, worker
-from apps.api.app.db import Base, Document, Job, LayoutTemplate, SourcePage, Translation, User, now
+from apps.api.app.db import Base, Document, Job, LayoutTemplate, Person, SourcePage, Translation, User, now
 from apps.api.app.security import ORIGIN, passwords
 from scripts import index_approved_layouts
 from test_layout_formats import sample_form
@@ -72,8 +72,8 @@ class WebTests(unittest.TestCase):
         self.enterContext(patch.object(security.redis, "pipeline", return_value=RedisPipeline()))
         self.enterContext(patch.object(storage, "ROOT", Path(self.enterContext(tempfile.TemporaryDirectory()))))
         with sessions.begin() as session:
-            session.add_all(User(username=name, display_name=name, role="operator", password_hash=self.hash)
-                            for name in ("alice", "bob"))
+            session.add_all(User(username=name, display_name=name, role=role, password_hash=self.hash)
+                            for name, role in (("alice", "admin"), ("bob", "translator")))
         self.alice = self.login("alice")
         self.bob = self.login("bob")
 
@@ -116,18 +116,27 @@ class WebTests(unittest.TestCase):
         with main.Session() as db:
             return db.scalars(select(Job).where(Job.person_id == UUID(person), Job.job_type == "translation")).all()
 
+    def bob_workspace(self):
+        with main.Session.begin() as db:
+            bob = db.scalar(select(User).where(User.username == "bob"))
+            person = Person(created_by=bob.id, translator_id=bob.id, full_name="Other Workspace")
+            db.add(person)
+            db.flush()
+            return str(person.id)
+
     def confirmed_document(self, client=None, person=None, *, category="land", page_count=1, source_bytes=None):
         client = client or self.alice
         if person is None:
-            person = client.post("/api/v1/people", json={"full_name": "Synthetic Workspace"}).json()["id"]
+            person = (self.bob_workspace() if client is self.bob else
+                      client.post("/api/v1/people", json={"full_name": "Synthetic Workspace"}).json()["id"])
         data = source_bytes
         if data is None:
             with pymupdf.open() as pdf:
                 for index in range(page_count):
                     pdf.new_page().insert_text((72, 72), f"Synthetic {uuid4()} page {index + 1}")
                 data = pdf.tobytes()
-        uploaded = client.post(f"/api/v1/people/{person}/uploads", data={"single": True, "auto": False},
-                               files={"files": ("source.pdf", data, "application/pdf")})
+        uploaded = self.alice.post(f"/api/v1/people/{person}/uploads", data={"single": True, "auto": False},
+                                   files={"files": ("source.pdf", data, "application/pdf")})
         self.assertEqual(uploaded.status_code, 202, uploaded.text)
         worker.process(uploaded.json()["job_id"])
         def document():
@@ -620,6 +629,164 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.alice.post("/api/v1/auth/logout").status_code, 200)
         self.assertEqual(self.alice.get("/api/v1/auth/me").status_code, 401)
 
+    def test_student_translation_and_review_are_scoped_to_assignments(self):
+        def staff(role, name):
+            response = self.alice.post("/api/v1/accounts", json={
+                "role": role, "username": name, "display_name": name, "password": "Synthetic password 123",
+            })
+            self.assertEqual(response.status_code, 201, response.text)
+            return response.json()["id"], self.login(name)
+
+        _, consultancy = staff("consultancy", "consultancy")
+        _, outsider = staff("consultancy", "other-consultancy")
+        second_id, second_translator = staff("translator", "second-translator")
+        account_data = {"role": "reviewer", "username": "blocked", "display_name": "Blocked",
+                        "password": "Synthetic password 123"}
+        self.assertEqual(consultancy.post("/api/v1/accounts", json=account_data).status_code, 403)
+
+        def student(name):
+            response = consultancy.post("/api/v1/students", json={
+                "full_name": name, "notes": "Internal notes",
+                "account": {"username": name.upper(), "password": "Synthetic password 123"},
+            })
+            self.assertEqual(response.status_code, 201, response.text)
+            return response.json()["id"]
+
+        first, second = student("student-one"), student("student-two")
+        with main.Session() as db:
+            assignments = [str(db.get(Person, UUID(item)).translator_id) for item in (first, second)]
+        self.assertNotEqual(assignments[0], assignments[1])
+        translator, other_translator = ((second_translator, self.bob) if assignments[0] == second_id
+                                        else (self.bob, second_translator))
+        student_client = self.login("student-one")
+        self.assertEqual([row["id"] for row in student_client.get("/api/v1/students").json()], [first])
+        workspace = f"/api/v1/students/{first}"
+        self.assertNotIn("notes", student_client.get(workspace).json())
+        self.assertEqual(outsider.get(workspace).status_code, 404)
+        self.assertEqual(other_translator.get(workspace).status_code, 404)
+
+        def identify(client, title, *, single):
+            with pymupdf.open() as pdf:
+                pdf.new_page().insert_text((72, 72), title)
+                response = client.post(workspace + "/uploads", data={"single": single, "auto": True},
+                                       files={"files": ("source.pdf", pdf.tobytes(), "application/pdf")})
+            self.assertEqual(response.status_code, 202, response.text)
+            with patch.object(worker, "OpenAI") as provider:
+                provider.return_value.__enter__.return_value.responses.parse.return_value = SimpleNamespace(
+                    model="synthetic", usage=None, output_parsed=None)
+                worker.process(response.json()["job_id"])
+            return next(row for row in translator.get(workspace + "/documents").json()
+                        if row["pages"][0][0] == response.json()["uploads"][0])
+
+        pending = identify(student_client, "Student source", single=False)
+        confirmed = identify(consultancy, "Consultancy source", single=True)
+        self.assertEqual(self.confirm(first, pending, translation="always", client=translator).json()["jobs"], [])
+        self.assertEqual(self.translation_jobs(first), [])
+
+        def translate(document):
+            endpoint = f"/api/v1/documents/{document['id']}/translate"
+            self.assertEqual(student_client.post(endpoint, json={}).status_code, 403)
+            response = translator.post(endpoint, json={"verify": False})
+            self.assertEqual(response.status_code, 202, response.text)
+
+            def draft(args, **kwargs):
+                word = Word()
+                word.add_paragraph("Synthetic translation")
+                word.save(args.output)
+                return {"usage": [("synthetic", None)]}
+
+            with patch.object(worker.engine, "run", draft), patch.object(worker, "preview", return_value=None):
+                worker.process(response.json()["id"])
+            version, = translator.get(f"/api/v1/documents/{document['id']}/translations").json()
+            return f"/api/v1/translations/{version['id']}"
+
+        translation = translate(pending)
+        self.assertEqual(consultancy.get(translation + "/download").status_code, 404)
+        self.assertEqual(student_client.post(workspace + "/export", json={}).status_code, 409)
+        self.assertEqual(translator.post(translation + "/review", json={"status": "APPROVED"}).status_code, 403)
+        self.assertFalse(translator.post(translation + "/submit-review").json()["reviewer_assigned"])
+        self.assertEqual([row["id"] for row in self.alice.get("/api/v1/students?assignment=reviewer").json()], [first])
+        first_reviewer_id, reviewer_one = staff("reviewer", "reviewer-one")
+        second_reviewer_id, reviewer_two = staff("reviewer", "reviewer-two")
+        self.assertTrue(translator.post(translation + "/submit-review").json()["reviewer_assigned"])
+        reviewer_id = next(row["reviewer_id"] for row in self.alice.get(workspace + "/documents").json()
+                           if row["id"] == pending["id"])
+        self.assertIn(reviewer_id, [first_reviewer_id, second_reviewer_id])
+        reviewer, other_reviewer = ((reviewer_one, reviewer_two) if reviewer_id == first_reviewer_id
+                                    else (reviewer_two, reviewer_one))
+        self.assertEqual(other_reviewer.get(translation + "/source").status_code, 404)
+        self.assertEqual(reviewer.get(translation + "/source").status_code, 200)
+        self.assertEqual(reviewer.get(workspace + "/uploads").status_code, 403)
+        source_upload = pending["pages"][0][0]
+        self.assertEqual(reviewer.get(f"/api/v1/uploads/{source_upload}/download").status_code, 404)
+        self.assertEqual([row["id"] for row in reviewer.get(workspace + "/documents").json()], [pending["id"]])
+        self.assertEqual(translator.post(f"/api/v1/documents/{pending['id']}/translate", json={}).status_code, 409)
+
+        other_version = translate(confirmed)
+        self.assertTrue(translator.post(other_version + "/submit-review").json()["reviewer_assigned"])
+        self.assertEqual(reviewer.get(other_version + "/source").status_code, 404)
+        self.assertEqual(other_reviewer.get(other_version + "/source").status_code, 200)
+        self.assertEqual(reviewer.post(translation + "/review", json={"status": "CORRECTION_REQUIRED"}).status_code, 422)
+        self.assertEqual(reviewer.post(translation + "/review", json={
+            "status": "CORRECTION_REQUIRED", "notes": "Check the source date.",
+        }).status_code, 200)
+        self.assertEqual(consultancy.get(translation + "/download").status_code, 404)
+        word, stream = Word(), io.BytesIO()
+        word.add_paragraph("Corrected synthetic translation")
+        word.save(stream)
+        corrected = translator.post(f"/api/v1/documents/{pending['id']}/corrected-translation",
+                                    data={"base_version_id": translation.rsplit("/", 1)[1]},
+                                    files={"file": ("corrected.docx", stream.getvalue())})
+        self.assertEqual(corrected.status_code, 201, corrected.text)
+        version = f"/api/v1/translations/{corrected.json()['id']}"
+        self.assertTrue(translator.post(version + "/submit-review").json()["reviewer_assigned"])
+        self.assertEqual(other_reviewer.post(version + "/review", json={"status": "APPROVED"}).status_code, 404)
+        self.assertEqual(reviewer.post(version + "/review", json={"status": "APPROVED"}).status_code, 200)
+        for client in (consultancy, student_client):
+            rows = {row["id"]: row for row in client.get(workspace + "/documents").json()}
+            self.assertEqual(rows[pending["id"]]["latest"]["id"], corrected.json()["id"])
+            self.assertIsNone(rows[confirmed["id"]]["latest"])
+            self.assertEqual(client.get(version + "/download").status_code, 200)
+            self.assertEqual(client.get(other_version + "/download").status_code, 404)
+        self.assertEqual(outsider.get(version + "/download").status_code, 404)
+        export = student_client.post(workspace + "/export", json={})
+        self.assertEqual(export.status_code, 202, export.text)
+        with main.Session() as db:
+            self.assertEqual(db.get(Job, UUID(export.json()["id"])).payload["translations"], [corrected.json()["id"]])
+        self.assertEqual(self.alice.patch(f"/api/v1/documents/{confirmed['id']}/reviewer",
+                                          json={"assignee_id": reviewer_id}).status_code, 200)
+        self.assertEqual(other_reviewer.get(other_version + "/download").status_code, 404)
+        self.assertEqual(reviewer.get(other_version + "/download").status_code, 200)
+        self.assertEqual(self.alice.post(other_version + "/review", json={"status": "APPROVED"}).status_code, 200)
+        self.assertEqual(student_client.get(other_version + "/download").status_code, 200)
+
+    def test_student_without_an_available_translator_can_be_assigned_later(self):
+        with main.Session.begin() as db:
+            translator = db.scalar(select(User).where(User.username == "bob"))
+            translator.is_active = False
+            translator_id = str(translator.id)
+        self.alice.post("/api/v1/accounts", json={
+            "role": "consultancy", "username": "consultancy", "display_name": "Consultancy",
+            "password": "Synthetic password 123",
+        }).raise_for_status()
+        consultancy = self.login("consultancy")
+        body = {"full_name": "Synthetic Student",
+                "account": {"username": "waiting-student", "password": "Synthetic password 123"}}
+        created = consultancy.post("/api/v1/students", json=body)
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(consultancy.post("/api/v1/students", json=body).status_code, 409)
+        identifier = created.json()["id"]
+        queue = "/api/v1/students?assignment=translator"
+        self.assertEqual([row["id"] for row in self.alice.get(queue).json()], [identifier])
+        assignment = f"/api/v1/students/{identifier}/translator"
+        put = {"assignee_id": translator_id}
+        self.assertEqual(consultancy.patch(assignment, json=put).status_code, 403)
+        self.assertEqual(self.alice.patch(assignment, json=put).status_code, 422)
+        self.alice.patch(f"/api/v1/accounts/{translator_id}", json={"active": True}).raise_for_status()
+        self.alice.patch(assignment, json=put).raise_for_status()
+        self.assertEqual(self.alice.get(queue).json(), [])
+        self.assertEqual(self.bob.get(f"/api/v1/students/{identifier}").status_code, 200)
+
     def test_upload_group_translate_review_export(self):
         person = self.alice.post("/api/v1/people", json={"full_name": "Synthetic Person"}).json()["id"]
         with pymupdf.open() as pdf:
@@ -880,7 +1047,7 @@ class WebTests(unittest.TestCase):
                                      files={"files": (f"{label}.pdf", data, "application/pdf")})
             self.assertEqual(staged.status_code, 202)
             uploads.extend(staged.json()["uploads"])
-        foreign = self.bob.post("/api/v1/people", json={"full_name": "Other Workspace"}).json()["id"]
+        foreign = self.bob_workspace()
         self.assertEqual(self.bob.post(f"/api/v1/people/{foreign}/identify",
                                       json={"uploads": uploads}).status_code, 404)
         options = {"uploads": uploads, "auto": False}

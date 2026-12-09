@@ -40,13 +40,17 @@ export const displayDate = (value: string) =>
   new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short",
     timeZone: process.env.NEXT_PUBLIC_DISPLAY_TIMEZONE || "Asia/Kathmandu" }).format(new Date(value));
 
-export type Person = { id: string; full_name: string; reference_code: string; notes?: string; created_at: string; updated_at?: string; archived_at?: string };
+export type Role = "admin" | "consultancy" | "translator" | "reviewer" | "student";
+export type Account = { id: string; username: string; role: Role; display_name: string; is_active: boolean };
+export type Person = { id: string; full_name: string; reference_code: string; notes?: string; created_at: string; updated_at?: string; archived_at?: string;
+  managed?: boolean; consultancy_id?: string | null; translator_id?: string | null; student_account?: Pick<Account, "id" | "username" | "is_active"> | null };
 export type SourcePage = [string, number];
-export type DocumentRow = { id: string; title: string; document_type: string; grouping_status: string; revision: number; pages: SourcePage[]; latest?: Version; processing?: string; archived_at?: string; created_at?: string; translation_preferences?: { auto: boolean; verify: boolean } | null };
+export type DocumentRow = { id: string; title: string; document_type: string; grouping_status: string; revision: number; pages: SourcePage[]; latest?: Version; processing?: string; archived_at?: string; created_at?: string;
+  workflow_status?: string | null; reviewer_id?: string | null; translation_preferences?: { auto: boolean; verify: boolean } | null };
 export type Original = { id: string; original_filename: string; page_count: number };
-export type Job = { id: string; person_id: string; document_id?: string; job_type: string; current_stage: string; status: string; attempt_count: number; created_at: string };
+export type Job = { id: string; person_id: string; document_id?: string; job_type: string; current_stage: string; status: string; attempt_count: number; created_at: string; can_manage?: boolean };
 export type Notice = { id: string; job_id: string; title: string; read_at?: string; created_at: string };
-export type Version = { id: string; version: number; source_revision: number; correction_base_id?: string | null; review_status: string; review_notes: string; has_preview: boolean; preview_pending?: boolean; verification_method?: "full" | "targeted" | "field_checks" | null; layout_template_id?: string | null; layout_status?: "APPLIED" | "NEEDS_REVIEW" | null; layout_candidate_status?: "CANDIDATE" | "APPROVED" | null; layout_version?: number | null; profile_status?: "EXTRACTED" | "FALLBACK_QUEUED" | "UNAVAILABLE" | null; profile_conflicts?: number | null };
+export type Version = { id: string; version: number; source_revision: number; correction_base_id?: string | null; review_status: string; review_notes: string; has_preview: boolean; preview_pending?: boolean; reviewer_assigned?: boolean; verification_method?: "full" | "targeted" | "field_checks" | null; layout_template_id?: string | null; layout_status?: "APPLIED" | "NEEDS_REVIEW" | null; layout_candidate_status?: "CANDIDATE" | "APPROVED" | null; layout_version?: number | null; profile_status?: "EXTRACTED" | "FALLBACK_QUEUED" | "UNAVAILABLE" | null; profile_conflicts?: number | null };
 export type CorrectionReview = { base_version: number | null; changes: {
   fact_id: string; label: string; before: string; after: string; upload_id: string; page: number; confirmed: boolean;
 }[] };

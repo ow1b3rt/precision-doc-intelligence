@@ -21,7 +21,8 @@ class Record:
 
 class User(Record, Base):
     __tablename__ = "users"
-    __table_args__ = (CheckConstraint("role IN ('admin','operator')"),)
+    __table_args__ = (CheckConstraint("role IN ('admin','consultancy','translator','reviewer','student')",
+                                      name="ck_users_role"),)
     username: Mapped[str] = mapped_column(String(80), unique=True)
     email: Mapped[str | None] = mapped_column(String(254))
     display_name: Mapped[str] = mapped_column(String(160))
@@ -29,6 +30,7 @@ class User(Record, Base):
     role: Mapped[str] = mapped_column(String(16))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     last_login_at = mapped_column(DateTime(timezone=True))
+    last_assigned_at = mapped_column(DateTime(timezone=True))
 
 
 class LoginSession(Record, Base):
@@ -43,12 +45,19 @@ class LoginSession(Record, Base):
 class Person(Record, Base):
     __tablename__ = "people"
     created_by = mapped_column(ForeignKey("users.id"), index=True, nullable=False)
+    consultancy_id = mapped_column(ForeignKey("users.id"), index=True)
+    student_user_id = mapped_column(ForeignKey("users.id"), unique=True)
+    translator_id = mapped_column(ForeignKey("users.id"), index=True)
     full_name: Mapped[str] = mapped_column(String(160))
     reference_code: Mapped[str] = mapped_column(String(80), default="")
     notes: Mapped[str] = mapped_column(Text, default="")
     archived_at = mapped_column(DateTime(timezone=True))
     deleted_at = mapped_column(DateTime(timezone=True))
     updated_at = mapped_column(DateTime(timezone=True), default=now, onupdate=now, nullable=False)
+
+    @property
+    def layout_owner_id(self):
+        return self.consultancy_id or self.created_by
 
 
 class Upload(Record, Base):
@@ -67,6 +76,7 @@ class Upload(Record, Base):
 class Document(Record, Base):
     __tablename__ = "documents"
     person_id = mapped_column(ForeignKey("people.id"), index=True, nullable=False)
+    reviewer_id = mapped_column(ForeignKey("users.id"), index=True)
     title: Mapped[str] = mapped_column(String(160))
     document_type: Mapped[str] = mapped_column(String(80), default="unknown")
     grouping_status: Mapped[str] = mapped_column(String(24), default="REVIEW_REQUIRED")

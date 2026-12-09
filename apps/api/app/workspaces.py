@@ -2,17 +2,51 @@ import os
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import false, select
 
-from .db import Audit, Job, Person, SourcePage, Upload
+from .db import Audit, Document, Job, Person, SourcePage, Upload
 
 PENDING_JOB_STATUSES = ("QUEUED", "RUNNING", "RETRY_SCHEDULED", "CANCEL_REQUESTED")
+CLIENT_ROLES = {"consultancy", "student"}
 
 
 def visible_people(user):
     query = select(Person).where(Person.deleted_at.is_(None))
-    if user.role != "admin":
-        query = query.where(Person.created_by == user.id)
+    match user.role:
+        case "admin":
+            return query
+        case "consultancy":
+            return query.where(Person.consultancy_id == user.id)
+        case "student":
+            return query.where(Person.student_user_id == user.id)
+        case "translator":
+            return query.where(Person.translator_id == user.id)
+        case "reviewer":
+            return query.where(Person.id.in_(select(Document.person_id).where(
+                Document.reviewer_id == user.id, Document.deleted_at.is_(None),
+                Document.grouping_status == "CONFIRMED",
+            )))
+    return query.where(false())
+
+
+def require_role(user, *roles):
+    if user.role not in ("admin", *roles):
+        raise HTTPException(403, "This action is unavailable to your role")
+
+
+def managed_student(person):
+    return person.student_user_id is not None or person.translator_id is not None
+
+
+def legacy_automation(user, person):
+    return user.role == "admin" and user.is_active and not managed_student(person)
+
+
+def visible_documents(query, user):
+    if user.role == "reviewer":
+        return query.where(Document.reviewer_id == user.id, Document.grouping_status == "CONFIRMED")
+    if user.role in CLIENT_ROLES:
+        return query.where(Document.grouping_status != "SUPERSEDED")
     return query
 
 
@@ -20,7 +54,7 @@ def person_for(db, user, identifier, lock=False):
     query = visible_people(user).where(Person.id == identifier)
     person = db.scalar(query.with_for_update().execution_options(populate_existing=True) if lock else query)
     if not person:
-        raise HTTPException(404, "Workspace not found")
+        raise HTTPException(404, "Student workspace not found")
     return person
 
 
@@ -29,6 +63,11 @@ def resource_for(db, user, model, identifier):
     if item is None or getattr(item, "deleted_at", None):
         raise HTTPException(404, "Resource not found")
     person_for(db, user, item.person_id)
+    if user.role == "reviewer" and (model is not Document or item.reviewer_id != user.id
+                                    or item.grouping_status != "CONFIRMED"):
+        raise HTTPException(404, "Resource not found")
+    if user.role in CLIENT_ROLES and model is Document and item.grouping_status == "SUPERSEDED":
+        raise HTTPException(404, "Resource not found")
     return item
 
 

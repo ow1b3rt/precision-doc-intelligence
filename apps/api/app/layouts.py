@@ -133,16 +133,16 @@ def learn_approved_translation(db, person, document, translation):
             with TemporaryDirectory() as folder:
                 source = Path(folder) / "source.pdf"
                 source_pdf(db, translation.source_pages, source)
-                template = remember_layout(db, person.created_by, family, source_signature(source), data, approved=True)
+                template = remember_layout(db, person.layout_owner_id, family, source_signature(source), data, approved=True)
             if template is None:
                 return
             translation.layout_candidate_id = template.id
         else:
-            db.scalar(select(User.id).where(User.id == person.created_by).with_for_update())
+            db.scalar(select(User.id).where(User.id == person.layout_owner_id).with_for_update())
             template = db.get(LayoutTemplate, translation.layout_candidate_id, populate_existing=True)
     except (OSError, ValueError, RuntimeError):
         return
-    if (template is not None and template.owner_id == person.created_by
+    if (template is not None and template.owner_id == person.layout_owner_id
             and template.document_type == family and template.approval_status == "CANDIDATE"):
         blueprint = ruled_layout(data)
         if blueprint is not None:

@@ -10,26 +10,30 @@ from threading import BoundedSemaphore
 from typing import Literal
 from uuid import UUID, uuid4
 
+from argon2.exceptions import VerificationError
 from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, or_, select, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased
 from starlette.background import BackgroundTask
 
 from date_rules import apply_ad_dates, with_ad_dates
+from .assignments import active_documents, awaiting_review, current_versions, select_assignee
 from .corrections import correction_matches
-from .db import (Audit, Document, Job, LayoutTemplate, Notification, Person, ProfileFact, Session, SourcePage,
+from .db import (Audit, Document, Job, LayoutTemplate, LoginSession, Notification, Person, ProfileFact, Session, SourcePage,
                  Translation, Upload, Usage, User, now)
 from .editor_docx import editor_docx
 from .highlights import apply_highlights, highlight_list
 from .layouts import learn_approved_translation, template_from
 from .profiles import extraction_states, profile_query, profile_sections
-from .security import COOKIE, CSRF_COOKIE, SECURE, authenticate, authenticated, database, find_session, issue_session, redis, same_origin
+from .security import COOKIE, CSRF_COOKIE, SECURE, authenticate, authenticated, database, find_session, issue_session, passwords, redis, same_origin
 from .storage import MAX_BYTES, allocate, path_for, render_page, same_word_contents, save_stream, source_pdf, validate_word
-from .workspaces import (PENDING_JOB_STATUSES, grouping_preferences, pending_translation, person_for,
-                         queue, resource_for, snapshot, translate, validate_pages, visible_people, write_pages)
+from .workspaces import (CLIENT_ROLES, PENDING_JOB_STATUSES, grouping_preferences, legacy_automation, managed_student,
+                         pending_translation, person_for, queue, require_role, resource_for, snapshot, translate,
+                         validate_pages, visible_documents, visible_people, write_pages)
 
 app = FastAPI(title="Nepali Document Intelligence", docs_url=None, redoc_url=None, openapi_url=None)
 api = APIRouter(prefix="/api/v1")
@@ -91,6 +95,35 @@ class PersonInput(BaseModel):
     reference_code: str = Field(default="", max_length=80)
     notes: str = Field(default="", max_length=4000)
     archived: bool = False
+
+
+class Credentials(BaseModel):
+    username: str = Field(min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9_.-]+$")
+    password: str = Field(min_length=12, max_length=256)
+
+
+class StaffInput(Credentials):
+    display_name: str = Field(min_length=1, max_length=160, pattern=r"\S")
+    role: Literal["consultancy", "translator", "reviewer"]
+
+
+class AccountUpdate(BaseModel):
+    active: bool | None = None
+    password: str | None = Field(default=None, min_length=12, max_length=256)
+
+
+class PasswordChange(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    password: str = Field(min_length=12, max_length=256)
+
+
+class StudentInput(PersonInput):
+    account: Credentials | None = None
+    consultancy_id: UUID | None = None
+
+
+class AssignmentInput(BaseModel):
+    assignee_id: UUID | None
 
 
 class GroupInput(BaseModel):
@@ -194,25 +227,119 @@ def me(user=auth_dep):
     return fields(user, "id username display_name role")
 
 
+def add_account(db, credentials, role, name):
+    account = User(username=credentials.username.lower(), display_name=name.strip(),
+                   role=role, password_hash=passwords.hash(credentials.password))
+    db.add(account)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "Username is already in use") from None
+    return account
+
+
+def revoke_account_sessions(db, account):
+    db.execute(update(LoginSession).where(LoginSession.user_id == account.id,
+                                          LoginSession.revoked_at.is_(None)).values(revoked_at=now()))
+
+
+@api.post("/auth/password", status_code=204)
+def change_password(body: PasswordChange, user=auth_dep, db=db_dep):
+    account = db.get(User, user.id, with_for_update=True, populate_existing=True)
+    try:
+        passwords.verify(account.password_hash, body.current_password)
+    except VerificationError:
+        raise HTTPException(403, "Current password is incorrect") from None
+    account.password_hash = passwords.hash(body.password)
+    revoke_account_sessions(db, account)
+    db.add(Audit(user_id=user.id, action="change_password", resource_id=user.id))
+    db.commit()
+
+
+@api.get("/accounts")
+def accounts(role: Literal["admin", "consultancy", "translator", "reviewer", "student"] | None = None,
+             offset: int = 0, search: str = Query("", max_length=160), active: bool | None = None,
+             user=auth_dep, db=db_dep):
+    require_role(user)
+    query = select(User)
+    if role:
+        query = query.where(User.role == role)
+    if active is not None:
+        query = query.where(User.is_active == active)
+    if search.strip():
+        term = search.strip()
+        query = query.where(or_(User.username.icontains(term, autoescape=True),
+                                User.display_name.icontains(term, autoescape=True)))
+    rows = db.scalars(query.order_by(User.username).offset(max(0, offset)).limit(100)).all()
+    return [fields(row, "id username display_name role is_active") for row in rows]
+
+
+@api.post("/accounts", status_code=201)
+def create_staff(body: StaffInput, user=auth_dep, db=db_dep):
+    require_role(user)
+    account = add_account(db, body, body.role, body.display_name)
+    db.add(Audit(user_id=user.id, action="create_account", resource_id=account.id))
+    db.commit()
+    return fields(account, "id username display_name role is_active")
+
+
+@api.patch("/accounts/{identifier}")
+def update_account(identifier: UUID, body: AccountUpdate, user=auth_dep, db=db_dep):
+    require_role(user, "consultancy")
+    if user.role == "consultancy":
+        student = db.scalar(visible_people(user).where(Person.student_user_id == identifier))
+        if student is None:
+            raise HTTPException(404, "Account unavailable")
+    account = db.get(User, identifier, with_for_update=True, populate_existing=True)
+    if account is None:
+        raise HTTPException(404, "Account unavailable")
+    if account.id == user.id:
+        raise HTTPException(409, "Use Settings to change your own password")
+    if body.active is not None:
+        account.is_active = body.active
+    if body.password is not None:
+        account.password_hash = passwords.hash(body.password)
+    if body.active is False or body.password is not None:
+        revoke_account_sessions(db, account)
+    db.add(Audit(user_id=user.id, action="update_account", resource_id=account.id))
+    db.commit()
+    return fields(account, "id username display_name role is_active")
+
+
+def active_assignee(db, identifier, role):
+    if identifier is None:
+        return None
+    account = db.get(User, identifier, with_for_update=True, populate_existing=True)
+    if account is None or account.role != role or not account.is_active:
+        raise HTTPException(422, f"Select an active {role} account")
+    return account
+
+
 @api.get("/dashboard")
 def dashboard(user=auth_dep, db=db_dep):
     workspace_ids = visible_people(user).with_only_columns(Person.id)
-    document_ids = select(Document.id).where(Document.person_id.in_(workspace_ids),
-                                             Document.deleted_at.is_(None))
+    document_ids = visible_documents(select(Document.id).where(Document.person_id.in_(workspace_ids),
+                                                               Document.deleted_at.is_(None)), user)
     scoped_jobs = visible_jobs(user).with_only_columns(Job.id)
     states = dict(db.execute(select(Job.status, func.count()).where(Job.id.in_(scoped_jobs))
                              .group_by(Job.status)).all())
     tokens = db.execute(select(func.coalesce(func.sum(Usage.input_tokens), 0),
                                func.coalesce(func.sum(Usage.output_tokens), 0))
                         .where(Usage.job_id.in_(scoped_jobs))).one()
+    translations = select(func.count()).select_from(Translation).where(Translation.document_id.in_(document_ids))
+    if user.role in CLIENT_ROLES or user.role == "reviewer":
+        translations = translations.join(Document, Document.id == Translation.document_id).where(
+            Translation.source_revision == Document.revision)
+        translations = (translations.where(Translation.review_status == "APPROVED") if user.role in CLIENT_ROLES
+                        else translations.where(Translation.review_status != "UNREVIEWED"))
     return {
         "people": db.scalar(select(func.count()).select_from(workspace_ids.subquery())),
         "documents": db.scalar(select(func.count()).select_from(document_ids.subquery())),
         "queued": states.get("QUEUED", 0) + states.get("RETRY_SCHEDULED", 0),
         "running": states.get("RUNNING", 0),
         "failed": states.get("FAILED", 0),
-        "translations": db.scalar(select(func.count()).select_from(Translation)
-                                  .where(Translation.document_id.in_(document_ids))),
+        "translations": db.scalar(translations),
         "awaiting_review": db.scalar(select(func.count()).select_from(Document).where(
             Document.id.in_(document_ids), Document.grouping_status == "REVIEW_REQUIRED")),
         "input_tokens": tokens[0],
@@ -227,10 +354,25 @@ def settings(user=auth_dep):
             "max_upload_bytes": MAX_BYTES}
 
 
+@api.get("/students")
 @api.get("/people")
 def people(offset: int = 0, search: str = Query("", max_length=160), sort: str = "recent",
-           archived: bool | None = None, user=auth_dep, db=db_dep):
+           archived: bool | None = None, assignment: Literal["translator", "reviewer"] | None = None,
+           user=auth_dep, db=db_dep):
     query = visible_people(user)
+    if assignment:
+        require_role(user)
+        active = select(User.id).where(User.is_active.is_(True), User.role == assignment)
+        query = query.where(Person.archived_at.is_(None))
+        if assignment == "translator":
+            query = query.where(Person.student_user_id.is_not(None),
+                                or_(Person.translator_id.is_(None), Person.translator_id.not_in(active)))
+        else:
+            pending = select(Document.person_id).where(
+                *active_documents(), awaiting_review(),
+                or_(Document.reviewer_id.is_(None), Document.reviewer_id.not_in(active)),
+            )
+            query = query.where(Person.id.in_(pending))
     if search.strip():
         term = search.strip()
         query = query.where(or_(Person.full_name.icontains(term, autoescape=True),
@@ -243,9 +385,20 @@ def people(offset: int = 0, search: str = Query("", max_length=160), sort: str =
 
 
 @api.post("/people", status_code=201)
-def create_person(body: PersonInput, user=auth_dep, db=db_dep):
+@api.post("/students", status_code=201)
+def create_person(body: StudentInput, user=auth_dep, db=db_dep):
+    require_role(user, "consultancy")
+    if user.role == "consultancy" and (body.account is None or body.consultancy_id is not None):
+        raise HTTPException(422, "Enter student login credentials")
+    if body.consultancy_id is not None and body.account is None:
+        raise HTTPException(422, "Enter student login credentials")
+    consultancy = active_assignee(db, body.consultancy_id, "consultancy")
+    account = add_account(db, body.account, "student", body.full_name) if body.account else None
     person = Person(created_by=user.id, full_name=body.full_name.strip(),
-                    reference_code=body.reference_code, notes=body.notes)
+                    reference_code=body.reference_code, notes=body.notes,
+                    consultancy_id=user.id if user.role == "consultancy" else consultancy.id if consultancy else None,
+                    student_user_id=account.id if account else None,
+                    translator_id=select_assignee(db, "translator") if account else None)
     db.add(person)
     db.flush()
     db.add(Audit(user_id=user.id, action="create_person", resource_id=person.id))
@@ -253,42 +406,79 @@ def create_person(body: PersonInput, user=auth_dep, db=db_dep):
     return fields(person, "id full_name reference_code")
 
 
+@api.get("/students/{person_id}")
 @api.get("/people/{person_id}")
 def get_person(person_id: UUID, user=auth_dep, db=db_dep):
-    return fields(person_for(db, user, person_id),
-                  "id full_name reference_code notes archived_at created_at created_by")
+    person = person_for(db, user, person_id)
+    result = fields(person, "id full_name reference_code archived_at created_at") | {"managed": managed_student(person)}
+    if user.role in {"admin", "translator", "consultancy"}:
+        result |= fields(person, "notes")
+    if user.role in {"admin", "consultancy"}:
+        account = db.get(User, person.student_user_id) if person.student_user_id else None
+        result["student_account"] = fields(account, "id username is_active") if account else None
+    if user.role == "admin":
+        result |= fields(person, "created_by consultancy_id translator_id")
+    return result
 
 
+@api.patch("/students/{person_id}/translator")
+def assign_translator(person_id: UUID, body: AssignmentInput, user=auth_dep, db=db_dep):
+    require_role(user)
+    person = person_for(db, user, person_id, lock=True)
+    account = active_assignee(db, body.assignee_id, "translator")
+    person.translator_id = account.id if account else None
+    if account:
+        account.last_assigned_at = now()
+    db.add(Audit(user_id=user.id, action="assign_translator", resource_id=person.id))
+    db.commit()
+    return fields(person, "id translator_id")
+
+
+@api.patch("/students/{person_id}")
 @api.patch("/people/{person_id}")
 def edit_person(person_id: UUID, body: PersonInput, user=auth_dep, db=db_dep):
     person = person_for(db, user, person_id, lock=True)
+    require_role(user, "consultancy")
     person.full_name, person.reference_code, person.notes = body.full_name.strip(), body.reference_code, body.notes
-    person.archived_at = now() if body.archived else None
+    if user.role == "admin":
+        person.archived_at = now() if body.archived else None
+    if person.student_user_id:
+        db.get(User, person.student_user_id).display_name = person.full_name
     db.add(Audit(user_id=user.id, action="edit_person", resource_id=person.id))
     db.commit()
     return fields(person, "id full_name reference_code notes archived_at")
 
 
+@api.delete("/students/{person_id}", status_code=204)
 @api.delete("/people/{person_id}", status_code=204)
 def delete_person(person_id: UUID, user=auth_dep, db=db_dep):
     person = person_for(db, user, person_id, lock=True)
+    require_role(user)
     person.deleted_at = now()
+    if person.student_user_id:
+        account = db.get(User, person.student_user_id, with_for_update=True)
+        account.is_active = False
+        revoke_account_sessions(db, account)
     db.add(Audit(user_id=user.id, action="delete_person", resource_id=person.id))
     db.commit()
 
 
+@api.get("/students/{person_id}/uploads")
 @api.get("/people/{person_id}/uploads")
 def uploads(person_id: UUID, offset: int = 0, user=auth_dep, db=db_dep):
     person_for(db, user, person_id)
+    require_role(user, "consultancy", "student", "translator")
     return [fields(row, "id original_filename mime_type page_count file_size created_at")
             for row in listing(db, select(Upload).where(Upload.person_id == person_id), offset)]
 
 
+@api.post("/students/{person_id}/uploads", status_code=202)
 @api.post("/people/{person_id}/uploads", status_code=202)
 def upload(person_id: UUID, files: list[UploadFile] = File(), single: bool = Form(False),
            auto: bool = Form(True), verify: bool = Form(False), reprocess: bool = Form(False),
            defer: bool = Form(False), user=auth_dep, db=db_dep):
     person = person_for(db, user, person_id, lock=True)
+    require_role(user, "consultancy", "student")
     if person.archived_at or not 1 <= len(files) <= 10:
         raise HTTPException(422, "Select up to ten files in an active workspace")
     allocated, pages, duplicates, accepted = [], [], [], []
@@ -321,7 +511,7 @@ def upload(person_id: UUID, files: list[UploadFile] = File(), single: bool = For
         if len(pages) > 100:
             raise HTTPException(422, "Upload batch exceeds 100 pages")
         job = queue(db, person.id, user.id, "segmentation",
-                    {"pages": pages, "single": single, "auto": auto, "verify": verify}) if pages and not defer else None
+                    {"pages": pages, "single": single, "auto": auto and legacy_automation(user, person), "verify": verify}) if pages and not defer else None
         db.commit()
     except Exception:
         db.rollback()
@@ -331,9 +521,11 @@ def upload(person_id: UUID, files: list[UploadFile] = File(), single: bool = For
     return {"job_id": job.id if job else None, "duplicates": duplicates, "uploads": accepted}
 
 
+@api.post("/students/{person_id}/identify", status_code=202)
 @api.post("/people/{person_id}/identify", status_code=202)
 def identify_uploads(person_id: UUID, body: IdentifyInput, user=auth_dep, db=db_dep):
     person = person_for(db, user, person_id, lock=True)
+    require_role(user, "consultancy", "student", "translator")
     if person.archived_at or len(set(body.uploads)) != len(body.uploads):
         raise HTTPException(422, "Invalid batch")
     pages = []
@@ -344,7 +536,7 @@ def identify_uploads(person_id: UUID, body: IdentifyInput, user=auth_dep, db=db_
         pages.extend([str(row.id), number] for number in range(1, row.page_count + 1))
     if len(pages) > 100:
         raise HTTPException(422, "Upload batch exceeds 100 pages")
-    payload = {"pages": pages, "single": body.single, "auto": body.auto, "verify": body.verify}
+    payload = {"pages": pages, "single": body.single, "auto": body.auto and legacy_automation(user, person), "verify": body.verify}
     pending = db.scalars(select(Job).where(
         Job.person_id == person.id, Job.job_type == "segmentation",
         Job.status.in_(["QUEUED", "RUNNING", "RETRY_SCHEDULED"]),
@@ -371,23 +563,44 @@ def thumbnail(upload_id: UUID, number: int, user=auth_dep, db=db_dep):
                     media_type="image/jpeg")
 
 
+@api.get("/students/{person_id}/documents")
 @api.get("/people/{person_id}/documents")
 def documents(person_id: UUID, offset: int = 0, user=auth_dep, db=db_dep):
-    person_for(db, user, person_id)
-    query = select(Document).where(Document.person_id == person_id, Document.deleted_at.is_(None))
+    person = person_for(db, user, person_id)
+    query = visible_documents(select(Document).where(Document.person_id == person_id, Document.deleted_at.is_(None)), user)
+    if user.role == "reviewer":
+        query = query.order_by(awaiting_review().desc())
+    translator = db.get(User, person.translator_id) if person.translator_id else None
     result = []
     for row in listing(db, query, offset):
         pages = snapshot(db, row.id)
-        latest = db.scalar(select(Translation).where(Translation.document_id == row.id)
-                           .order_by(Translation.version.desc()).limit(1))
+        versions = select(Translation).where(Translation.document_id == row.id)
+        if user.role in CLIENT_ROLES or user.role == "reviewer":
+            versions = versions.where(Translation.source_revision == row.revision)
+        if user.role == "reviewer":
+            versions = versions.where(Translation.review_status != "UNREVIEWED")
+        latest = db.scalar(versions.order_by(Translation.version.desc()).limit(1))
+        available = latest
+        if user.role in CLIENT_ROLES:
+            available = db.scalar(versions.where(Translation.review_status == "APPROVED")
+                                  .order_by(Translation.version.desc()).limit(1))
         latest_job = db.scalar(select(Job).where(Job.document_id == row.id, Job.job_type == "translation")
                                .order_by(Job.created_at.desc()).limit(1))
+        review_status = latest.review_status if latest and latest.source_revision == row.revision else None
+        if review_status == "IN_REVIEW":
+            reviewer = db.get(User, row.reviewer_id) if row.reviewer_id else None
+            if reviewer is None or not reviewer.is_active:
+                review_status = "AWAITING_REVIEWER"
+        if review_status is None and person.student_user_id and (translator is None or not translator.is_active):
+            review_status = "AWAITING_TRANSLATOR"
         result.append(fields(row, "id title document_type grouping_status revision created_at archived_at") |
                       {"pages": pages,
                        "translation_preferences": grouping_preferences(db, row, pages, TranslationInput().verify)
-                       if row.grouping_status == "REVIEW_REQUIRED" else None,
-                       "latest": fields(latest, "id version review_status source_revision") if latest else None,
-                       "processing": latest_job.status if latest_job else None})
+                       if row.grouping_status == "REVIEW_REQUIRED" and user.role not in CLIENT_ROLES else None,
+                       "latest": fields(available, "id version review_status source_revision") if available else None,
+                       "workflow_status": review_status,
+                       "reviewer_id": row.reviewer_id if user.role == "admin" else None,
+                       "processing": latest_job.status if latest_job and latest_job.payload["revision"] == row.revision else None})
     return result
 
 
@@ -395,6 +608,7 @@ def documents(person_id: UUID, offset: int = 0, user=auth_dep, db=db_dep):
 def archive_document(document_id: UUID, user=auth_dep, db=db_dep):
     row = resource_for(db, user, Document, document_id)
     person_for(db, user, row.person_id, lock=True)
+    require_role(user)
     row.archived_at = now() if row.archived_at is None else None
     db.add(Audit(user_id=user.id, action="toggle_archive_document", resource_id=row.id))
     db.commit()
@@ -405,14 +619,17 @@ def archive_document(document_id: UUID, user=auth_dep, db=db_dep):
 def delete_document(document_id: UUID, user=auth_dep, db=db_dep):
     row = resource_for(db, user, Document, document_id)
     person_for(db, user, row.person_id, lock=True)
+    require_role(user)
     row.deleted_at = now()
     db.add(Audit(user_id=user.id, action="delete_document", resource_id=row.id))
     db.commit()
 
 
+@api.post("/students/{person_id}/group")
 @api.post("/people/{person_id}/group")
 def regroup(person_id: UUID, body: Regroup, user=auth_dep, db=db_dep):
     person = person_for(db, user, person_id, lock=True)
+    require_role(user, "translator")
     if person.archived_at:
         raise HTTPException(409, "Restore the workspace before confirming grouping")
     if len(set(body.replaces)) != len(body.replaces):
@@ -422,6 +639,8 @@ def regroup(person_id: UUID, body: Regroup, user=auth_dep, db=db_dep):
         raise HTTPException(404, "Document unavailable")
     if any(row.archived_at or row.grouping_status == "SUPERSEDED" for row in replaced):
         raise HTTPException(409, "Select active document groups")
+    for row in replaced:
+        ensure_editable_workflow(db, user, person, row)
     if body.expected_revisions is not None and body.expected_revisions != {row.id: row.revision for row in replaced}:
         raise HTTPException(409, "Grouping changed. Reopen the editor to inspect the latest pages")
     selected = [page for group in body.groups for page in group.pages]
@@ -447,6 +666,7 @@ def regroup(person_id: UUID, body: Regroup, user=auth_dep, db=db_dep):
             if changed:
                 db.execute(delete(SourcePage).where(SourcePage.document_id == row.id))
                 row.revision += 1
+                row.reviewer_id = None
         else:
             row = Document(person_id=person_id)
             db.add(row)
@@ -456,7 +676,7 @@ def regroup(person_id: UUID, body: Regroup, user=auth_dep, db=db_dep):
         db.flush()
         if changed:
             write_pages(db, row, group.pages)
-        if (body.translation == "auto" and preferences["auto"]
+        if (legacy_automation(user, person) and body.translation == "auto" and preferences["auto"]
                 and any(status == "REVIEW_REQUIRED" for status, _ in contributors)):
             jobs.append(translation_after_confirmation(db, row, user.id, preferences["verify"]).id)
         results.append(row.id)
@@ -474,9 +694,11 @@ def translation_after_confirmation(db, document, user_id, verify):
     return existing or translate(db, document, user_id, verify)
 
 
+@api.post("/students/{person_id}/confirm-grouping")
 @api.post("/people/{person_id}/confirm-grouping")
 def confirm_grouping(person_id: UUID, body: ConfirmGroups, user=auth_dep, db=db_dep):
     person = person_for(db, user, person_id, lock=True)
+    require_role(user, "translator")
     if person.archived_at:
         raise HTTPException(409, "Restore the workspace before confirming grouping")
     identifiers = {item.id for item in body.documents}
@@ -503,7 +725,8 @@ def confirm_grouping(person_id: UUID, body: ConfirmGroups, user=auth_dep, db=db_
         row.grouping_status = "CONFIRMED"
         row.classification_metadata = (row.classification_metadata or {}) | {"translation_preferences": preferences}
         db.add(Audit(user_id=user.id, action="confirm_grouping", resource_id=row.id))
-        if body.translation == "always" or (body.translation == "auto" and preferences["auto"]):
+        if legacy_automation(user, person) and (body.translation == "always"
+                                                or (body.translation == "auto" and preferences["auto"])):
             jobs.append(translation_after_confirmation(db, row, user.id, preferences["verify"]).id)
     db.commit()
     return {"documents": [item.id for item in body.documents], "jobs": jobs}
@@ -526,7 +749,9 @@ def source_preview(document_id: UUID, user=auth_dep, db=db_dep):
 def queue_translation(document_id: UUID, body: QueueTranslationInput, user=auth_dep, db=db_dep):
     document = resource_for(db, user, Document, document_id)
     person = person_for(db, user, document.person_id, lock=True)
+    require_role(user, "translator")
     db.refresh(document)
+    ensure_editable_workflow(db, user, person, document)
     if document.grouping_status != "CONFIRMED" or document.archived_at or document.deleted_at or person.archived_at:
         raise HTTPException(409, "Confirm grouping before translation")
     if pending_translation(db, document.id):
@@ -534,7 +759,7 @@ def queue_translation(document_id: UUID, body: QueueTranslationInput, user=auth_
     template_id = body.layout_template_id
     if template_id is not None:
         template = db.get(LayoutTemplate, template_id)
-        if template is None or template.owner_id != person.created_by or template.approval_status != "APPROVED":
+        if template is None or template.owner_id != person.layout_owner_id or template.approval_status != "APPROVED":
             raise HTTPException(404, "Translation template unavailable")
         if template.document_type != document.document_type.strip().lower()[:80]:
             raise HTTPException(409, "Select a template for this document type")
@@ -547,19 +772,27 @@ def translation_for(db, user, identifier):
     row = db.get(Translation, identifier)
     if not row:
         raise HTTPException(404, "Translation unavailable")
-    resource_for(db, user, Document, row.document_id)
+    document = resource_for(db, user, Document, row.document_id)
+    if user.role in CLIENT_ROLES and (row.review_status != "APPROVED" or row.source_revision != document.revision):
+        raise HTTPException(404, "Translation unavailable")
+    if user.role == "reviewer" and (row.review_status == "UNREVIEWED" or row.source_revision != document.revision):
+        raise HTTPException(404, "Translation unavailable")
     return row
 
 
+@api.get("/students/{person_id}/profile")
 @api.get("/people/{person_id}/profile")
 def person_profile(person_id: UUID, user=auth_dep, db=db_dep):
     person_for(db, user, person_id)
+    require_role(user, "translator")
     return {"sections": profile_sections(db, person_id), "extractions": list(extraction_states(db, person_id).values())}
 
 
+@api.post("/students/{person_id}/profile/extractions", status_code=202)
 @api.post("/people/{person_id}/profile/extractions", status_code=202)
 def queue_profile_extractions(person_id: UUID, body: ProfileExtractionInput, user=auth_dep, db=db_dep):
     person = person_for(db, user, person_id, lock=True)
+    require_role(user, "translator")
     if person.archived_at:
         raise HTTPException(409, "Restore the workspace before extracting profile facts")
     identifiers = {item.id for item in body.documents}
@@ -587,9 +820,11 @@ def queue_profile_extractions(person_id: UUID, body: ProfileExtractionInput, use
     return {"jobs": jobs}
 
 
+@api.post("/students/{person_id}/profile/facts/{identifier}/review")
 @api.post("/people/{person_id}/profile/facts/{identifier}/review")
 def review_fact(person_id: UUID, identifier: UUID, body: FactReview, user=auth_dep, db=db_dep):
     person = person_for(db, user, person_id, lock=True)
+    require_role(user, "translator")
     row = db.execute(profile_query(person_id).where(ProfileFact.id == identifier)).first()
     if row is None:
         raise HTTPException(404, "Profile fact unavailable")
@@ -608,11 +843,13 @@ def review_fact(person_id: UUID, identifier: UUID, body: FactReview, user=auth_d
     return fields(fact, "id review_status") | {"value": with_ad_dates(fact.value)}
 
 
+@api.get("/students/{person_id}/layout-templates")
 @api.get("/people/{person_id}/layout-templates")
 def layout_templates(person_id: UUID, offset: int = 0, document_type: str | None = Query(None, max_length=80),
                      user=auth_dep, db=db_dep):
     person = person_for(db, user, person_id)
-    query = select(LayoutTemplate).where(LayoutTemplate.owner_id == person.created_by, LayoutTemplate.approval_status == "APPROVED")
+    require_role(user, "translator")
+    query = select(LayoutTemplate).where(LayoutTemplate.owner_id == person.layout_owner_id, LayoutTemplate.approval_status == "APPROVED")
     if document_type is not None:
         query = query.where(LayoutTemplate.document_type == document_type.strip().lower()[:80])
     return [fields(row, "id name document_type version") for row in listing(db, query, offset)]
@@ -621,6 +858,7 @@ def layout_templates(person_id: UUID, offset: int = 0, document_type: str | None
 @api.post("/translations/{identifier}/layout-template")
 def save_layout_template(identifier: UUID, body: TemplateInput, user=auth_dep, db=db_dep):
     translation = translation_for(db, user, identifier)
+    require_role(user, "translator")
     document = resource_for(db, user, Document, translation.document_id)
     person = person_for(db, user, document.person_id, lock=True)
     db.refresh(document)
@@ -634,14 +872,14 @@ def save_layout_template(identifier: UUID, body: TemplateInput, user=auth_dep, d
         layout, digest = template_from(path_for(translation.docx_storage_key).read_bytes())
     except (ValueError, OSError):
         raise HTTPException(422, "Word document cannot be used as a reusable layout") from None
-    db.scalar(select(User.id).where(User.id == person.created_by).with_for_update())
-    family = (LayoutTemplate.owner_id == person.created_by, LayoutTemplate.document_type == category)
+    db.scalar(select(User.id).where(User.id == person.layout_owner_id).with_for_update())
+    family = (LayoutTemplate.owner_id == person.layout_owner_id, LayoutTemplate.document_type == category)
     name = body.name.strip()
     existing = db.scalar(select(LayoutTemplate).where(*family, LayoutTemplate.name == name, LayoutTemplate.layout_hash == digest))
     if existing:
         return fields(existing, "id name document_type version")
     version = (db.scalar(select(func.max(LayoutTemplate.version)).where(*family)) or 0) + 1
-    template = LayoutTemplate(owner_id=person.created_by, document_type=category, name=name, version=version,
+    template = LayoutTemplate(owner_id=person.layout_owner_id, document_type=category, name=name, version=version,
                               layout=layout, layout_hash=digest)
     db.add(template)
     db.flush()
@@ -652,7 +890,9 @@ def save_layout_template(identifier: UUID, body: TemplateInput, user=auth_dep, d
 
 @api.get("/documents/{document_id}/translations")
 def versions(document_id: UUID, user=auth_dep, db=db_dep):
-    resource_for(db, user, Document, document_id)
+    document = resource_for(db, user, Document, document_id)
+    require_role(user, "translator", "reviewer")
+    reviewer = db.get(User, document.reviewer_id) if document.reviewer_id else None
     pending_previews = {payload.get("translation_id") for payload in db.scalars(
         select(Job.payload).where(Job.document_id == document_id, Job.job_type == "preview",
                                   Job.status.in_(PENDING_JOB_STATUSES))
@@ -661,10 +901,14 @@ def versions(document_id: UUID, user=auth_dep, db=db_dep):
     query = (select(Translation, candidate.approval_status, func.coalesce(applied.version, candidate.version))
              .outerjoin(candidate, candidate.id == Translation.layout_candidate_id)
              .outerjoin(applied, applied.id == Translation.layout_template_id)
-             .where(Translation.document_id == document_id).order_by(Translation.created_at.desc()).limit(100))
+             .where(Translation.document_id == document_id))
+    if user.role == "reviewer":
+        query = query.where(Translation.review_status != "UNREVIEWED", Translation.source_revision == document.revision)
+    query = query.order_by(Translation.version.desc()).limit(100)
     return [fields(row, "id version source_revision correction_base_id review_status review_notes model verification_method "
                         "layout_template_id layout_status profile_status profile_conflicts created_at")
             | {"has_preview": bool(row.preview_storage_key), "preview_pending": str(row.id) in pending_previews,
+               "reviewer_assigned": bool(reviewer and reviewer.is_active),
                "layout_candidate_status": candidate_status,
                "layout_version": layout_version} for row, candidate_status, layout_version in db.execute(query)]
 
@@ -672,6 +916,8 @@ def versions(document_id: UUID, user=auth_dep, db=db_dep):
 @api.get("/translations/{identifier}/download")
 def translated_docx(identifier: UUID, for_edit: bool = False, user=auth_dep, db=db_dep):
     row = translation_for(db, user, identifier)
+    if for_edit:
+        require_role(user, "translator")
     filename = f"translation-v{row.version}.docx"
     mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     artifact = asset(row.docx_storage_key, filename, mime)
@@ -696,8 +942,12 @@ def translated_pdf(identifier: UUID, user=auth_dep, db=db_dep):
 @api.post("/translations/{identifier}/preview", status_code=202)
 def queue_preview(identifier: UUID, user=auth_dep, db=db_dep):
     row = translation_for(db, user, identifier)
+    require_role(user, "translator", "reviewer")
     document = resource_for(db, user, Document, row.document_id)
     person_for(db, user, document.person_id, lock=True)
+    db.refresh(document)
+    db.refresh(row)
+    translation_for(db, user, identifier)
     if row.preview_storage_key:
         raise HTTPException(409, "Preview is already available")
     prior = db.scalars(select(Job).where(
@@ -723,8 +973,10 @@ def corrected_translation(document_id: UUID, file: UploadFile = File(),
 
 def editable_translation(db, user, document, base, *, lock=False, allow_archived=False):
     person = person_for(db, user, document.person_id, lock=lock)
+    require_role(user, "translator")
     if lock:
         db.refresh(document, with_for_update=True)
+    ensure_editable_workflow(db, user, person, document)
     if document.deleted_at or person.deleted_at:
         raise HTTPException(404, "Translation unavailable")
     if document.grouping_status != "CONFIRMED" or (not allow_archived and (document.archived_at or person.archived_at)):
@@ -773,6 +1025,7 @@ def save_corrected_translation(db, user, document, base, data, *, deduplicate=Fa
 @api.get("/translations/{identifier}/highlights")
 def list_highlights(identifier: UUID, user=auth_dep, db=db_dep):
     row = translation_for(db, user, identifier)
+    require_role(user, "translator")
     try:
         data = path_for(row.docx_storage_key).read_bytes()
         validate_word(data)
@@ -828,6 +1081,7 @@ def translation_corrections(db, person, document, row):
 @api.get("/translations/{identifier}/corrections")
 def list_corrections(identifier: UUID, user=auth_dep, db=db_dep):
     row = translation_for(db, user, identifier)
+    require_role(user, "translator")
     document = resource_for(db, user, Document, row.document_id)
     person = person_for(db, user, document.person_id)
     result, _ = translation_corrections(db, person, document, row)
@@ -837,6 +1091,7 @@ def list_corrections(identifier: UUID, user=auth_dep, db=db_dep):
 @api.post("/translations/{identifier}/corrections/{fact_id}/confirm")
 def confirm_correction(identifier: UUID, fact_id: UUID, user=auth_dep, db=db_dep):
     row = translation_for(db, user, identifier)
+    require_role(user, "translator")
     document = resource_for(db, user, Document, row.document_id)
     person = person_for(db, user, document.person_id, lock=True)
     db.refresh(document, with_for_update=True)
@@ -873,10 +1128,21 @@ def review(identifier: UUID, body: Review, user=auth_dep, db=db_dep):
     row = translation_for(db, user, identifier)
     document = resource_for(db, user, Document, row.document_id)
     person = person_for(db, user, document.person_id, lock=True)
+    require_role(user, "reviewer")
     db.refresh(document)
     db.refresh(row, with_for_update=True)
     if document.deleted_at or person.deleted_at:
         raise HTTPException(404, "Translation unavailable")
+    if user.role == "reviewer" and document.reviewer_id != user.id:
+        raise HTTPException(404, "Translation unavailable")
+    if managed_student(person) or user.role == "reviewer":
+        if body.status not in {"APPROVED", "CORRECTION_REQUIRED"}:
+            raise HTTPException(422, "Select Approve or Return for corrections")
+        verify_reviewable(db, person, document, row)
+        if user.role == "reviewer" and row.review_status != "IN_REVIEW":
+            raise HTTPException(409, "This translation is no longer awaiting review")
+        if body.status == "CORRECTION_REQUIRED" and not body.notes.strip():
+            raise HTTPException(422, "Enter notes for the translator")
     row.review_status, row.review_notes = body.status, body.notes
     row.reviewed_by, row.reviewed_at = user.id, now()
     if body.status == "APPROVED":
@@ -886,13 +1152,83 @@ def review(identifier: UUID, body: Review, user=auth_dep, db=db_dep):
     return fields(row, "id review_status review_notes")
 
 
+def latest_translation(db, document):
+    return db.scalar(select(Translation).where(*current_versions(document))
+                     .order_by(Translation.version.desc()).limit(1))
+
+
+def ensure_editable_workflow(db, user, person, document):
+    if not legacy_automation(user, person):
+        row = latest_translation(db, document)
+        if row and row.review_status == "IN_REVIEW":
+            raise HTTPException(409, "Wait for the review decision before making changes")
+
+
+def verify_reviewable(db, person, document, row):
+    if (person.archived_at or document.archived_at or document.deleted_at
+            or document.grouping_status != "CONFIRMED" or pending_translation(db, document.id)
+            or latest_translation(db, document) != row or row.source_pages != snapshot(db, document.id)):
+        raise HTTPException(409, "Select the latest translation of the active source grouping")
+
+
+@api.post("/translations/{identifier}/submit-review")
+def submit_review(identifier: UUID, user=auth_dep, db=db_dep):
+    row = translation_for(db, user, identifier)
+    document = resource_for(db, user, Document, row.document_id)
+    person = person_for(db, user, document.person_id, lock=True)
+    require_role(user, "translator")
+    db.refresh(document)
+    db.refresh(row, with_for_update=True)
+    verify_reviewable(db, person, document, row)
+    if row.review_status == "APPROVED":
+        raise HTTPException(409, "This translation is already approved")
+    reviewer = db.get(User, document.reviewer_id) if document.reviewer_id else None
+    if reviewer is None or not reviewer.is_active:
+        document.reviewer_id = select_assignee(db, "reviewer")
+    if row.review_status != "IN_REVIEW":
+        row.review_status = "IN_REVIEW"
+        row.reviewed_at = row.reviewed_by = None
+        db.add(Audit(user_id=user.id, action="submit_translation_review", resource_id=row.id))
+    db.commit()
+    return {"id": row.id, "review_status": row.review_status, "reviewer_assigned": document.reviewer_id is not None}
+
+
+@api.patch("/documents/{document_id}/reviewer")
+def assign_reviewer(document_id: UUID, body: AssignmentInput, user=auth_dep, db=db_dep):
+    require_role(user)
+    document = resource_for(db, user, Document, document_id)
+    person = person_for(db, user, document.person_id, lock=True)
+    db.refresh(document)
+    row = latest_translation(db, document)
+    if row is None or row.review_status == "UNREVIEWED":
+        raise HTTPException(409, "Submit the translation for review before assigning a reviewer")
+    verify_reviewable(db, person, document, row)
+    account = active_assignee(db, body.assignee_id, "reviewer")
+    document.reviewer_id = account.id if account else None
+    if account:
+        account.last_assigned_at = now()
+    db.add(Audit(user_id=user.id, action="assign_reviewer", resource_id=document.id))
+    db.commit()
+    return fields(document, "id reviewer_id")
+
+
 def visible_jobs(user):
-    return select(Job).where(Job.person_id.in_(visible_people(user).with_only_columns(Person.id)))
+    query = select(Job).where(Job.person_id.in_(visible_people(user).with_only_columns(Person.id)))
+    if user.role in CLIENT_ROLES:
+        return query.where(or_(Job.job_type == "segmentation",
+                               (Job.job_type == "export") & (Job.requested_by == user.id)))
+    if user.role == "reviewer":
+        return query.where(Job.job_type == "preview", Job.requested_by == user.id,
+                           Job.document_id.in_(visible_documents(select(Document.id).where(
+                               Document.deleted_at.is_(None)), user)))
+    return query
 
 
-def job_fields(job):
+def job_fields(job, user):
     return fields(job, "id person_id document_id job_type status current_stage attempt_count "
-                       "started_at completed_at error_code created_at")
+                       "started_at completed_at error_code created_at") | {
+        "can_manage": user.role not in CLIENT_ROLES or job.requested_by == user.id,
+    }
 
 
 @api.get("/jobs")
@@ -903,7 +1239,7 @@ def jobs(person_id: UUID | None = None, status: str | None = None, offset: int =
         query = query.where(Job.person_id == person_id)
     if status:
         query = query.where(Job.status == status)
-    return [job_fields(job) for job in listing(db, query, offset)]
+    return [job_fields(job, user) for job in listing(db, query, offset)]
 
 
 def job_for(db, user, identifier, lock=False):
@@ -916,18 +1252,25 @@ def job_for(db, user, identifier, lock=False):
 
 @api.get("/jobs/{identifier}")
 def get_job(identifier: UUID, user=auth_dep, db=db_dep):
-    return job_fields(job_for(db, user, identifier))
+    return job_fields(job_for(db, user, identifier), user)
 
 
 @api.post("/jobs/{identifier}/retry", status_code=202)
 def retry(identifier: UUID, user=auth_dep, db=db_dep):
     prior = job_for(db, user, identifier)
+    require_role(user, "translator", "consultancy", "student", "reviewer")
+    if user.role in CLIENT_ROLES and prior.requested_by != user.id:
+        raise HTTPException(403, "Only the requester can retry this job")
     person = person_for(db, user, prior.person_id, lock=True)
     prior = job_for(db, user, identifier, True)
     db.refresh(prior)
     if prior.status not in {"FAILED", "CANCELLED"}:
         raise HTTPException(409, "Job is not eligible for retry")
     document = db.get(Document, prior.document_id) if prior.document_id else None
+    if prior.job_type == "translation" and document:
+        ensure_editable_workflow(db, user, person, document)
+    if prior.job_type == "preview":
+        translation_for(db, user, UUID(prior.payload["translation_id"]))
     if prior.job_type in {"translation", "profile"}:
         if (not document or document.deleted_at or document.archived_at or person.archived_at
                 or document.grouping_status != "CONFIRMED"):
@@ -946,14 +1289,19 @@ def retry(identifier: UUID, user=auth_dep, db=db_dep):
         ).limit(1))
     if existing:
         raise HTTPException(409, "A job of this type is already pending")
-    job = queue(db, prior.person_id, user.id, prior.job_type, dict(prior.payload), document)
+    payload = dict(prior.payload)
+    if prior.job_type == "segmentation" and not legacy_automation(user, person):
+        payload["auto"] = False
+    job = queue(db, prior.person_id, user.id, prior.job_type, payload, document)
     db.commit()
-    return job_fields(job)
+    return job_fields(job, user)
 
 
 @api.post("/jobs/{identifier}/cancel")
 def cancel(identifier: UUID, user=auth_dep, db=db_dep):
     job = job_for(db, user, identifier, True)
+    if user.role in CLIENT_ROLES and job.requested_by != user.id:
+        raise HTTPException(403, "Only the requester can cancel this job")
     if job.status == "RUNNING":
         job.status = "CANCEL_REQUESTED"
     elif job.status in {"QUEUED", "RETRY_SCHEDULED"}:
@@ -961,12 +1309,14 @@ def cancel(identifier: UUID, user=auth_dep, db=db_dep):
     else:
         raise HTTPException(409, "Job is not cancellable")
     db.commit()
-    return job_fields(job)
+    return job_fields(job, user)
 
 
+@api.post("/students/{person_id}/export", status_code=202)
 @api.post("/people/{person_id}/export", status_code=202)
 def queue_export(person_id: UUID, body: ExportInput, user=auth_dep, db=db_dep):
-    person_for(db, user, person_id)
+    person_for(db, user, person_id, lock=True)
+    require_role(user, "translator", "consultancy", "student")
     query = select(Document.id).where(Document.person_id == person_id, Document.deleted_at.is_(None),
                                       Document.grouping_status != "SUPERSEDED")
     if body.documents is not None:
@@ -976,21 +1326,24 @@ def queue_export(person_id: UUID, body: ExportInput, user=auth_dep, db=db_dep):
         raise HTTPException(404, "Document unavailable")
     chosen = []
     for document_id in document_ids:
-        row = db.scalar(select(Translation.id).where(Translation.document_id == document_id)
-                        .order_by(Translation.version.desc()).limit(1))
+        query = select(Translation.id).where(Translation.document_id == document_id)
+        if user.role in CLIENT_ROLES:
+            document = db.get(Document, document_id)
+            query = query.where(Translation.review_status == "APPROVED", *current_versions(document))
+        row = db.scalar(query.order_by(Translation.version.desc()).limit(1))
         if row:
             chosen.append(str(row))
     if not chosen:
         raise HTTPException(409, "No translations are available")
     job = queue(db, person_id, user.id, "export", {"translations": chosen})
     db.commit()
-    return job_fields(job)
+    return job_fields(job, user)
 
 
 @api.get("/jobs/{identifier}/download")
 def export_download(identifier: UUID, user=auth_dep, db=db_dep):
     job = job_for(db, user, identifier)
-    if job.status != "SUCCEEDED" or not job.artifact_key:
+    if job.job_type != "export" or job.status != "SUCCEEDED" or not job.artifact_key:
         raise HTTPException(404, "Export unavailable")
     for item in job.payload["translations"]:
         translation_for(db, user, UUID(item))
@@ -1064,7 +1417,8 @@ async def events(request: Request):
 
 @api.get("/usage")
 def usage(offset: int = 0, user=auth_dep, db=db_dep):
-    query = select(Usage).join(Job, Job.id == Usage.job_id)
+    query = select(Usage).join(Job, Job.id == Usage.job_id).where(
+        Job.id.in_(visible_jobs(user).with_only_columns(Job.id)))
     if user.role != "admin":
         query = query.where(Job.requested_by == user.id)
     return [fields(row, "id job_id model operation input_tokens output_tokens cached_input_tokens reasoning_tokens "

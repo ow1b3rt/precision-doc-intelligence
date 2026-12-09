@@ -26,6 +26,120 @@ function samplePdf(pages: 1 | 2 = 2) {
   return Buffer.from(data);
 }
 
+test("staff and student see the actions available at each review stage", async ({ page, context }, testInfo) => {
+  const student = { id: "student-one", full_name: "Synthetic Student", reference_code: "APP-24",
+    created_at: "2026-01-01T00:00:00Z", managed: true };
+  const document = { id: "document-one", title: "Academic transcript", document_type: "academic",
+    pages: [["synthetic-upload", 1]], grouping_status: "CONFIRMED", revision: 1 };
+  const account = { id: "consultancy-one", username: "demo-consultancy", display_name: "Demo Consultancy",
+    is_active: true, role: "consultancy" };
+  let registered = false;
+  let staffCreated = false;
+  let role = "admin";
+  let status = "";
+  const version = () => ({ id: "version-one", version: 1, source_revision: 1, review_status: status,
+    review_notes: "", has_preview: true });
+  await context.addCookies([{ name: "ndi_session", value: "synthetic", url: "http://localhost:3000", httpOnly: true }]);
+  await page.route("**/api/v1/**", async route => {
+    const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
+    const post = route.request().method() === "POST";
+    const reply = (json: unknown) => route.fulfill({ json });
+    if (path === "/auth/me") return reply({ username: role, display_name: "Demo Account", role });
+    if (path === "/accounts" && post) {
+      expect(route.request().postDataJSON()).toMatchObject({ username: account.username, role: "consultancy" });
+      staffCreated = true;
+      return reply(account);
+    }
+    if (path === "/accounts") return reply(staffCreated ? [account] : []);
+    if (path === "/students" && post) {
+      expect(route.request().postDataJSON()).toMatchObject({ full_name: student.full_name, account: { username: "demo-student" } });
+      registered = true;
+      return reply(student);
+    }
+    if (path === "/students") return reply(registered ? [student] : []);
+    if (path === "/students/student-one") return reply(student);
+    if (path.endsWith("/documents")) return reply([{ ...document, workflow_status: status,
+      latest: status && (role === "translator" || role === "reviewer" || status === "APPROVED") ? version() : null }]);
+    if (path.endsWith("/translate")) { status = "UNREVIEWED"; return reply({ id: "translation-job" }); }
+    if (path.endsWith("/translations")) return reply(status ? [version()] : []);
+    if (path.endsWith("/submit-review")) { status = "IN_REVIEW"; return reply({ reviewer_assigned: true }); }
+    if (path.endsWith("/review") && post) {
+      status = route.request().postDataJSON().status;
+      return reply(version());
+    }
+    if (path.endsWith("/preview") || path.endsWith("/source")) return route.fulfill({ body: samplePdf(), contentType: "application/pdf" });
+    return reply([]);
+  });
+
+  const capture = async (state: string, widths: number[]) => {
+    if (!process.env.NDI_CAPTURE_WORKFLOW) return;
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: width < 768 ? 844 : 900 });
+      await expect(page.locator("main")).toBeVisible();
+      if (state === "reviewer") {
+        await expect(page.getByRole("region", { name: "Original document" }).getByRole("img")).toBeVisible();
+        if (width >= 1024) {
+          await expect(page.getByRole("region", { name: "Translated document" }).getByRole("img")).toBeVisible();
+        }
+      }
+      await expect.poll(() => page.evaluate(() => window.document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      await page.screenshot({ path: testInfo.outputPath(`${state}-${width}.png`), fullPage: true, animations: "disabled" });
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+  };
+  await page.goto("/accounts");
+  await page.getByRole("button", { name: "New staff account" }).click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await page.getByLabel("Display name").fill(account.display_name);
+  await page.getByLabel("Username").fill(account.username);
+  await page.getByLabel("Initial password").fill("synthetic-initial-password");
+  await page.getByRole("button", { name: "Create account" }).click();
+  await expect(page.getByRole("button", { name: "Manage demo-consultancy" })).toBeVisible();
+  await capture("accounts", [768, 1440]);
+
+  role = "consultancy";
+  await page.goto("/students");
+  await page.getByRole("button", { name: "New student" }).click();
+  await page.getByLabel("Full name").fill(student.full_name);
+  await page.getByLabel("Username").fill("demo-student");
+  await page.getByLabel("Initial password").fill("synthetic-initial-password");
+  await page.getByRole("button", { name: "Create student" }).click();
+  await expect(page.getByRole("heading", { name: student.full_name })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Manage student login" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Upload files" }).click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await expect(page.getByLabel("Automatically translate confirmed groups")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Upload files" })).toBeFocused();
+
+  role = "translator";
+  await page.goto("/students/student-one");
+  await page.getByRole("button", { name: "Start translation" }).click();
+  await page.getByRole("link", { name: "Preview and review" }).click();
+  await expect(page.getByRole("link", { name: "Full edit" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Save review" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Submit for review" }).click();
+  await expect(page.getByText("Submitted for review.")).toBeVisible();
+
+  role = "reviewer";
+  await page.goto("/students/student-one");
+  await page.getByRole("link", { name: "Open review" }).click();
+  await expect(page.getByRole("link", { name: "Full edit" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Save review" })).toBeVisible();
+  await capture("reviewer", [390, 1024, 1440]);
+  await page.getByLabel("Review status").selectOption("APPROVED");
+  await page.getByRole("button", { name: "Save review" }).click();
+  await expect(page.getByText("Review saved.")).toBeVisible();
+
+  role = "student";
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "My documents" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Download approved DOCX" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Start translation" })).toHaveCount(0);
+  await capture("student", [360, 390, 768, 1024, 1440, 1920]);
+});
+
 test("private navigation and document workspace", async ({ page, context }) => {
   const person = { id: "test-person", full_name: "Synthetic Workspace", reference_code: "DEMO", created_at: "2026-01-01T00:00:00Z" };
   const document = { id: "demo-document", title: "Sample certificate", document_type: "citizenship", pages: [["sample-upload", 1]], grouping_status: "REVIEW_REQUIRED", revision: 1 };
@@ -47,13 +161,13 @@ test("private navigation and document workspace", async ({ page, context }) => {
         { name: "ndi_session", value: "synthetic", url: url.origin, httpOnly: true },
         { name: "ndi_csrf", value: "synthetic-csrf", url: url.origin },
       ]);
-      return reply({ username: "operator", role: "operator", display_name: "Demo Operator" });
+      return reply({ username: "operator", role: "admin", display_name: "Demo Operator" });
     }
-    if (path === "/auth/me") return reply({ username: "operator", role: "operator", display_name: "Demo Operator" });
+    if (path === "/auth/me") return reply({ username: "operator", role: "admin", display_name: "Demo Operator" });
     if (path === "/auth/logout") { await context.clearCookies(); return reply({ signed_out: true }); }
-    if (path === "/people" && post) { people = [person]; return reply(person); }
-    if (path === "/people") return reply(people);
-    if (path === "/people/test-person") return reply(person);
+    if (path === "/students" && post) { people = [person]; return reply(person); }
+    if (path === "/students") return reply(people);
+    if (path === "/students/test-person") return reply(person);
     if (path.endsWith("/uploads") && post) return reply({ uploads: ["sample-upload"], duplicates: [] });
     if (path.endsWith("/identify") && post) { documents = [document]; return reply({ job_id: "identify" }); }
     if (path.endsWith("/uploads")) return reply(documents.length ? [{ id: "sample-upload", original_filename: "sample.pdf", page_count: 1 }] : []);
@@ -115,10 +229,12 @@ test("private navigation and document workspace", async ({ page, context }) => {
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
 
-  await page.getByRole("button", { name: "New person" }).click();
+  await page.getByRole("button", { name: "New student" }).click();
   await page.getByLabel("Full name").fill(person.full_name);
   await page.getByLabel("Reference code").fill(person.reference_code);
-  await page.getByRole("button", { name: "Create workspace" }).click();
+  await page.getByRole("dialog").getByLabel("Username").fill("demo-student");
+  await page.getByLabel("Initial password").fill("synthetic-student-password");
+  await page.getByRole("button", { name: "Create student" }).click();
   await expect(page.getByRole("heading", { name: person.full_name })).toBeVisible();
 
   await page.getByRole("button", { name: "Upload files" }).click();
@@ -140,7 +256,7 @@ test("private navigation and document workspace", async ({ page, context }) => {
   await page.getByRole("link", { name: "Preview and review" }).click();
   await expect(page.getByRole("heading", { name: "Document review" })).toBeVisible();
   await expect(page.getByText("Layout v1 saved for review")).toBeVisible();
-  await expect(page.getByRole("link", { name: "Review profile evidence" })).toHaveAttribute("href", `/people/${person.id}/knowledge-base`);
+  await expect(page.getByRole("link", { name: "Review profile evidence" })).toHaveAttribute("href", `/students/${person.id}/knowledge-base`);
   await expect(page.getByText("Targeted numeric verification")).toBeVisible();
   const originalPreview = page.getByRole("region", { name: "Original document" });
   const translatedPreview = page.getByRole("region", { name: "Translated document" });
@@ -240,8 +356,8 @@ test("inspect and confirm one or several existing page groups", async ({ page, c
   await context.addCookies([{ name: "ndi_session", value: "synthetic", url: "http://localhost:3000", httpOnly: true }]);
   await page.route("**/api/v1/**", async route => {
     const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
-    if (path === "/auth/me") return route.fulfill({ json: { username: "operator", role: "operator", display_name: "Demo" } });
-    if (path === `/people/${person.id}`) return route.fulfill({ json: person });
+    if (path === "/auth/me") return route.fulfill({ json: { username: "operator", role: "admin", display_name: "Demo" } });
+    if (path === `/students/${person.id}`) return route.fulfill({ json: person });
     if (path.endsWith("/documents")) return route.fulfill({ json: documents });
     if (path.endsWith("/uploads")) return route.fulfill({ json: [
       { id: "front", original_filename: "front.pdf", page_count: 2 },
@@ -263,7 +379,7 @@ test("inspect and confirm one or several existing page groups", async ({ page, c
     }
     return route.fulfill({ json: [] });
   });
-  await page.goto(`/people/${person.id}`);
+  await page.goto(`/students/${person.id}`);
   const individual = page.getByRole("row").filter({ hasText: "Individual certificate" });
   await expect(individual.getByText("Grouping Review Required")).toBeVisible();
   await individual.getByRole("button", { name: "Confirm & Translate" }).click();
@@ -276,7 +392,7 @@ test("inspect and confirm one or several existing page groups", async ({ page, c
   await inspect.getByRole("button", { name: "Confirm & Translate" }).click();
   await expect(individual.getByText("confirmed", { exact: true })).toBeVisible();
   await expect(individual.getByText("queued", { exact: true })).toBeVisible();
-  await expect(individual.getByText("approved", { exact: true })).toBeVisible();
+  await expect(individual.getByText("Approved", { exact: true })).toBeVisible();
   await expect(individual.getByRole("link", { name: "DOCX v1" })).toBeVisible();
 
   await page.getByRole("checkbox", { name: "Select Selected certificate" }).check();
@@ -309,7 +425,7 @@ test("reviews highlighted text with the translated preview", async ({ page, cont
   await page.route("**/api/v1/**", async route => {
     const path = new URL(route.request().url()).pathname;
     const reply = (json: unknown) => route.fulfill({ json });
-    if (path.endsWith("/auth/me")) return reply({ username: "operator", display_name: "Operator", role: "operator" });
+    if (path.endsWith("/auth/me")) return reply({ username: "operator", display_name: "Operator", role: "admin" });
     if (path.endsWith("/translations")) return reply(saved ? [{
       ...version, id: "v2", version: 2, has_preview: savedPreviewReady,
       preview_pending: !savedPreviewReady,
@@ -332,7 +448,7 @@ test("reviews highlighted text with the translated preview", async ({ page, cont
     return reply([]);
   });
 
-  await page.goto("/people/p1/review/d1");
+  await page.goto("/students/p1/review/d1");
   await page.getByRole("link", { name: "Review highlights" }).click();
   await expect(page).toHaveURL(/\/review\/d1\/highlights\/v1$/);
   await expect(page.getByRole("heading", { name: "Review highlights" })).toBeVisible();
@@ -386,7 +502,7 @@ for (const sample of ["citizenship", "land", "legacy inline oval", "oval with cu
     await page.route("**/api/v1/**", async route => {
       const request = route.request();
       const path = new URL(request.url()).pathname;
-      if (path.endsWith("/auth/me")) return route.fulfill({ json: { username: "operator", display_name: "Operator", role: "operator" } });
+      if (path.endsWith("/auth/me")) return route.fulfill({ json: { username: "operator", display_name: "Operator", role: "admin" } });
       if (path.endsWith("/events")) return route.fulfill({ contentType: "text/event-stream", body: "data: []\n\n" });
       if (path.endsWith("/translations")) {
         return route.fulfill({ json: revised ? [{ ...version, id: "v2", version: 2 }, version] : [version] });
@@ -421,7 +537,7 @@ for (const sample of ["citizenship", "land", "legacy inline oval", "oval with cu
       return route.fulfill({ json: [] });
     });
 
-    await page.goto("/people/p1/review/d1");
+    await page.goto("/students/p1/review/d1");
     await page.getByRole("link", { name: "Full edit" }).click();
     await expect(page).toHaveURL(/\/edit\/v1$/);
     const legacy = sample === "legacy inline oval";

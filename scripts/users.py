@@ -21,7 +21,7 @@ def run(action):
     if action != "list_users":
         parser.add_argument("--username", required=True)
     if action == "create_user":
-        parser.add_argument("--role", choices=["admin", "operator"], default="operator")
+        parser.add_argument("--role", choices=["admin", "consultancy", "translator", "reviewer"], required=True)
         parser.add_argument("--display-name")
         parser.add_argument("--email")
         parser.add_argument("--disabled", action="store_true")

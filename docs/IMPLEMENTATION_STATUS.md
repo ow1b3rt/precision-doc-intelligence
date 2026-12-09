@@ -6,8 +6,8 @@ All 14 existing offline CLI tests passed using the project virtual environment. 
 
 ## Implemented
 
-- Next.js App Router workspace and FastAPI API with PostgreSQL migrations, private filesystem storage and operator or admin access.
-- Interactive local user provisioning, Argon2id, revocable hashed sessions, Origin and CSRF checks, and Redis-backed login throttling.
+- Next.js App Router workspace and FastAPI API with PostgreSQL migrations, private filesystem storage, and scoped admin, consultancy, translator, reviewer, and student access.
+- Local admin bootstrap, in-app staff and student provisioning, Argon2id, revocable hashed sessions, Origin and CSRF checks, and Redis-backed login throttling.
 - Person workspaces, private uploads, scoped duplicate detection, individual upload progress, bounded structured identification and manual grouping with ordered cross-upload pages.
 - Durable PostgreSQL job state, a separate dispatcher, Redis queue routing, Celery workers, cancellation, bounded rate-limit retry, and stale-job reconciliation.
 - CLI engine integration, immutable source snapshots, editable DOCX versions, manual corrected DOCX versions, review notes, optional LibreOffice previews, SSE notifications and asynchronous ZIP exports.

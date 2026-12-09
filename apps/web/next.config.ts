@@ -20,13 +20,13 @@ const config: NextConfig = {
         { key: "X-Frame-Options", value: "SAMEORIGIN" },
         { key: "Content-Security-Policy", value: contentPolicy },
       ],
-    }, {
-      source: "/people/:person/review/:document/edit/:version",
+    }, ...["students", "people"].map(directory => ({
+      source: `/${directory}/:person/review/:document/edit/:version`,
       headers: [{
         key: "Content-Security-Policy",
         value: contentPolicy.replace("script-src 'self' 'unsafe-inline'", "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'"),
       }],
-    }];
+    }))];
   },
 };
 export default config;

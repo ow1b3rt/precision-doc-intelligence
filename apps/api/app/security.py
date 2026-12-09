@@ -71,7 +71,7 @@ def authenticate(db, username, password, address):
                 raise HTTPException(429, "Too many login attempts")
     except RedisError:
         raise HTTPException(503, "Login temporarily unavailable") from None
-    user = db.scalar(select(User).where(User.username == username))
+    user = db.scalar(select(User).where(User.username == username).with_for_update())
     try:
         valid = passwords.verify(user.password_hash if user else dummy_hash, password)
     except VerificationError:

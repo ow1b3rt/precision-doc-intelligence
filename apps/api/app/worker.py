@@ -17,7 +17,7 @@ from sqlalchemy import func, or_, select, update
 
 import main as engine
 from date_rules import calendar_instructions
-from .db import Document, Job, LayoutTemplate, Notification, Person, ProfileFact, Session, Translation, Upload, Usage, now
+from .db import Document, Job, LayoutTemplate, Notification, Person, ProfileFact, Session, Translation, Upload, Usage, User, now
 from .formats import source_signature
 from .layouts import find_format, layout_family, layout_instructions, remember_layout, standardize
 from .profiles import (ARTIFACT, Extraction, artifact_instructions, compare_facts, comparison_context, confirmed_references,
@@ -25,7 +25,7 @@ from .profiles import (ARTIFACT, Extraction, artifact_instructions, compare_fact
 from .quality import PROMPT as REGION_PROMPT, verification_regions
 from .segmentation import Assignment, BOUNDARY_INSTRUCTIONS, Boundary, segment
 from .storage import allocate, path_for, render_page, source_pdf, validate_word
-from .workspaces import PENDING_JOB_STATUSES, queue, translate, write_pages
+from .workspaces import PENDING_JOB_STATUSES, legacy_automation, queue, translate, write_pages
 
 log = logging.getLogger(__name__)
 celery = Celery("documents", broker=os.getenv("REDIS_URL", "redis://localhost:6379/0"))
@@ -48,6 +48,9 @@ def record_usage(db, job_id, attempt, records):
 
 def identify(db, job, report_usage):
     pages = job.payload["pages"]
+    person = db.get(Person, job.person_id)
+    requester = db.get(User, job.requested_by)
+    auto = job.payload["auto"] and legacy_automation(requester, person)
     if job.payload["single"]:
         groups = [Assignment("Uploaded document", "unknown", pages, False, {"source": "manual_override"})]
     else:
@@ -77,7 +80,7 @@ def identify(db, job, report_usage):
     for group in groups:
         document = Document(person_id=job.person_id, title=group.title, document_type=group.category,
                             classification_metadata=group.metadata | {"translation_preferences": {
-                                "auto": job.payload["auto"], "verify": job.payload["verify"],
+                                "auto": auto, "verify": job.payload["verify"],
                             }},
                             grouping_status="REVIEW_REQUIRED" if group.review else "CONFIRMED")
         db.add(document)
@@ -85,7 +88,7 @@ def identify(db, job, report_usage):
         write_pages(db, document, group.pages)
         if group.review:
             db.add(Notification(user_id=job.requested_by, job_id=job.id, title="Grouping needs review"))
-        elif job.payload["auto"]:
+        elif auto:
             translate(db, document, job.requested_by, job.payload["verify"])
 
 
@@ -133,7 +136,7 @@ def perform_translation(db, job, progress, report_usage):
     person = db.get(Person, job.person_id)
     family = layout_family(job.payload.get("document_type", document.document_type
                            if document.revision == job.payload["revision"] else "unknown"))
-    owner_id = person.created_by
+    owner_id = person.layout_owner_id
     template_id = job.payload.get("layout_template_id")
     template = db.get(LayoutTemplate, UUID(template_id)) if template_id else None
     if template_id and (template is None or template.owner_id != owner_id or template.approval_status != "APPROVED"):

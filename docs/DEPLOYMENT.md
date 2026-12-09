@@ -1,5 +1,7 @@
 # Deployment
 
+Run the bundled Alembic upgrade before starting the version with student roles. The migration disables legacy operator accounts, revokes their sessions, and leaves their workspaces accessible to admins.
+
 ## Linux server with automatic HTTPS
 
 Point your domain's DNS at the server and make inbound TCP ports 80 and 443 available to Caddy. Run from the repository root on the server:

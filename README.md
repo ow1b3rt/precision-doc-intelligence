@@ -4,9 +4,11 @@
 
 For a Linux server, edit `.env` and run `bash setup.sh`. The script sets up Compose, migrations, the first administrator, and automatic HTTPS for your domain. [Linux server setup](docs/DEPLOYMENT.md#linux-server-with-automatic-https)
 
-The private web application provides person workspaces, original uploads, grouping review, background translation, Word versions, previews and ZIP exports. Preserve the existing `.env` and add a random alphanumeric `POSTGRES_PASSWORD`. Set `OPENAI_API_KEY` for live translation and automatic document identification.
+The private web application provides student workspaces, original uploads, grouping review, background translation, Word versions, previews and ZIP exports. Preserve the existing `.env` and add a random alphanumeric `POSTGRES_PASSWORD`. Set `OPENAI_API_KEY` for live translation and automatic document identification.
 
-Use the dashboard to open a recent person workspace or check processing activity. On narrow screens, use the navigation menu beside the application name to switch sections. Document rows adapt to the available space so review and translation actions stay visible.
+Admins create consultancy, translator, and reviewer accounts in **Accounts**. A consultancy creates a student and sets the initial login in **Students**. The student and consultancy can both upload documents, track progress, and download approved Word files. Account holders can change their password in **Settings**.
+
+The assigned translator checks the grouping, starts translation, edits the draft, and submits it for review. The assigned reviewer approves the translation or returns it with notes. Admins can find work awaiting assignment in the **Students** filters, reassign the translator or reviewer, and approve translations directly. On narrow screens, use the navigation menu beside the application name to switch sections.
 
 In Document review, use **Compare** to view the source and translation together, or select a full-width view for either document. **Open PDF** opens all pages in a separate browser tab.
 
